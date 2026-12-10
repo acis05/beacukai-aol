@@ -10,7 +10,6 @@ from scope_diag import scopes, requested, reason
 from dotenv import load_dotenv
 from fastapi import Form, FastAPI, Request, UploadFile, File, HTTPException, Depends
 from fastapi.responses import HTMLResponse, RedirectResponse, StreamingResponse
-from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from starlette.middleware.sessions import SessionMiddleware
 from sqlalchemy import create_engine, text
 from openpyxl import load_workbook, Workbook
@@ -41,8 +40,8 @@ if len(session_secret)<32 or session_secret.startswith(('change-me','ISI_','GANT
  raise RuntimeError('SESSION_SECRET wajib acak, minimal 32 karakter; lihat RAILWAY.md')
 key=HKDF(algorithm=hashes.SHA256(),length=32,salt=None,info=b'it-inventory/oauth-storage/v1').derive(session_secret.encode())
 fernet=Fernet(base64.urlsafe_b64encode(key))
-app=FastAPI(title="BeaBridge.id"); basic=HTTPBasic()
-app.add_middleware(SessionMiddleware,secret_key=session_secret,https_only=os.getenv('HTTPS_ONLY')=='true')
+app=FastAPI(title="BeaBridge.id")
+app.add_middleware(SessionMiddleware,secret_key=session_secret,https_only=os.getenv('HTTPS_ONLY','true').strip().lower()=='true', session_cookie='beabridge_session')
 db_url=os.getenv('DATABASE_URL','sqlite:///inventory.db')
 if db_url.startswith(('postgres://','postgresql://')):
  db_url='postgresql+psycopg://'+db_url.split('://',1)[1]
@@ -62,24 +61,68 @@ def password_hash(password, salt):
  return hashlib.scrypt(password.encode(),salt=bytes.fromhex(salt),n=16384,r=8,p=1).hex()
 with engine.begin() as c:
  c.execute(text('CREATE TABLE IF NOT EXISTS app_users (username VARCHAR(80) PRIMARY KEY, salt TEXT NOT NULL, digest TEXT NOT NULL, role VARCHAR(20) NOT NULL)'))
-def auth(r:Request,u:HTTPBasicCredentials=Depends(basic)):
- p=os.getenv('ADMIN_PASSWORD','')
- role=None
- if u.username=='admin':
-  if p and p!='change-me' and secrets.compare_digest(u.password.encode(),p.encode()): role='admin'
- else:
-  with engine.connect() as c: row=c.execute(text('SELECT salt,digest,role FROM app_users WHERE username=:u'),{'u':u.username}).fetchone()
-  if row and secrets.compare_digest(password_hash(u.password,row[0]),row[1]): role=row[2]
- if not role: raise HTTPException(401,'Login diperlukan',headers={'WWW-Authenticate':'Basic'})
- path=r.url.path
- if role!='admin' and (path.startswith(('/users','/databases','/oauth','/disconnect')) or (role=='viewer' and path not in ('/',) and not path.startswith('/report/'))): raise HTTPException(403,'Akses tidak diizinkan')
- if path.startswith('/customs') and role not in ('admin','exim'): raise HTTPException(403,'Akses dokumen BC tidak diizinkan')
- if role=='exim' and path!='/' and not path.startswith(('/report/','/customs')): raise HTTPException(403,'Akses tidak diizinkan')
- r.state.username=u.username
- r.state.role=role
- return role
+with engine.begin() as c:
+ c.execute(text('CREATE TABLE IF NOT EXISTS login_sessions (sid VARCHAR(64) PRIMARY KEY, username VARCHAR(80), expires BIGINT)'))
+ c.execute(text('CREATE TABLE IF NOT EXISTS disabled_users (username VARCHAR(80) PRIMARY KEY)'))
+def canonical_origin(value):
+ try:
+  u=urlparse(value.strip()); port=u.port
+  if u.scheme.lower() not in ('http','https') or not u.hostname or u.username or u.password or u.path not in ('','/') or u.query or u.fragment: return None
+  scheme=u.scheme.lower(); host=u.hostname.lower()
+  return scheme+'://'+host+(':'+str(port) if port and port != (443 if scheme=='https' else 80) else '')
+ except (ValueError,AttributeError): return None
 def guard(r:Request):
- if r.headers.get('origin') != (os.getenv('PUBLIC_ORIGIN') or str(r.base_url)).rstrip('/'): raise HTTPException(403,'Origin tidak sesuai')
+ allowed=canonical_origin(os.getenv('PUBLIC_ORIGIN','').strip() or str(r.base_url))
+ origin=r.headers.get('origin')
+ if origin is None:
+  ref=urlparse(r.headers.get('referer','')); origin=ref.scheme+'://'+ref.netloc
+ if not allowed or canonical_origin(origin)!=allowed: raise HTTPException(403,'Origin tidak sesuai. Buka aplikasi melalui domain resmi dan login kembali.')
+async def auth(r:Request):
+ sid=r.session.get('sid',''); role=None; username=None
+ with engine.connect() as c:
+  row=c.execute(text('SELECT username FROM login_sessions WHERE sid=:s AND expires>:t'),{'s':sid,'t':int(time.time())}).fetchone()
+  if row:
+   username=row[0]
+   if username=='admin': role='admin'
+   else: role=c.execute(text('SELECT role FROM app_users WHERE username=:u AND NOT EXISTS (SELECT 1 FROM disabled_users WHERE username=:u)'),{'u':username}).scalar()
+ if not role: raise HTTPException(401,'Login diperlukan')
+ path=r.url.path
+ if path!='/logout':
+  if role!='admin' and (path.startswith(('/users','/databases','/oauth','/disconnect')) or (role=='viewer' and path!='/' and not path.startswith('/report/'))): raise HTTPException(403,'Akses tidak diizinkan')
+  if path.startswith('/customs') and role not in ('admin','exim'): raise HTTPException(403,'Akses dokumen BC tidak diizinkan')
+  if role=='exim' and path!='/' and not path.startswith(('/report/','/customs')): raise HTTPException(403,'Akses tidak diizinkan')
+ r.state.username=username; r.state.role=role
+ from ui import identity
+ identity.set((username,role))
+ return role
+@app.get('/login',response_class=HTMLResponse)
+def login_page():
+ return HTMLResponse(page('Login','<section style="max-width:440px;margin:40px auto"><h2>Selamat datang</h2><form method="post" action="/login"><label>Username<input name="username" autocomplete="username" required></label><label>Password<input name="password" type="password" autocomplete="current-password" required></label><button>Masuk</button></form></section>',login=True),headers={'Cache-Control':'no-store'})
+@app.post('/login')
+def login(r:Request,username:str=Form(...),password:str=Form(...)):
+ guard(r); valid=False
+ if len(username)<=80 and len(password)<=256:
+  if username=='admin':
+   p=os.getenv('ADMIN_PASSWORD',''); valid=bool(p and p!='change-me' and secrets.compare_digest(p.encode(),password.encode()))
+  else:
+   with engine.connect() as c: row=c.execute(text('SELECT salt,digest FROM app_users WHERE username=:u AND NOT EXISTS (SELECT 1 FROM disabled_users WHERE username=:u)'),{'u':username}).fetchone()
+   valid=bool(row and secrets.compare_digest(password_hash(password,row[0]),row[1]))
+ if not valid: raise HTTPException(401,'Username atau password salah')
+ sid=secrets.token_hex(32)
+ with engine.begin() as c:
+  c.execute(text('DELETE FROM login_sessions WHERE expires<=:t OR sid=:s'),{'t':int(time.time()),'s':r.session.get('sid','')})
+  c.execute(text('INSERT INTO login_sessions VALUES (:s,:u,:t)'),{'s':sid,'u':username,'t':int(time.time())+43200})
+ r.session.clear(); r.session['sid']=sid
+ return RedirectResponse('/',303)
+@app.post('/logout',dependencies=[Depends(auth)])
+def logout(r:Request):
+ guard(r)
+ with engine.begin() as c: c.execute(text('DELETE FROM login_sessions WHERE sid=:s'),{'s':r.session.get('sid','')})
+ r.session.clear(); return RedirectResponse('/login',303)
+@app.exception_handler(HTTPException)
+async def http_error(r:Request,e:HTTPException):
+ if e.status_code==401 and r.url.path!='/login': return RedirectResponse('/login',303)
+ return HTMLResponse(page('Permintaan belum berhasil','<section><p class="notice">'+html.escape(str(e.detail))+'</p><a class="btn" href="'+('/login' if e.status_code==401 else '/')+'">Kembali</a></section>',login=e.status_code==401),status_code=e.status_code)
 def audit(c,event): c.execute(text('INSERT INTO audit VALUES (:e,:t)'),{'e':event,'t':str(time.time())})
 def save_token(d):
  import json
@@ -470,11 +513,11 @@ def disconnect(r:Request):
  return RedirectResponse('/',303)
 @app.get('/users',dependencies=[Depends(auth)])
 def users():
- with engine.connect() as c: rows=c.execute(text('SELECT username,role FROM app_users ORDER BY username')).fetchall()
- body='<section><p>Admin: akses penuh. Operator: sinkronisasi dan laporan tanpa pengaturan koneksi. Viewer: laporan saja.</p><form method="post" action="/users"><label>Username<input name="username" required maxlength="80"></label><label>Password baru<input name="password" type="password" required minlength="12"></label><label>Hak akses<select name="role"><option value="viewer">Viewer</option><option value="operator">Operator</option><option value="exim">EXIM</option></select></label><button>Simpan pengguna</button></form><table><tr><th>User</th><th>Role</th><th>Aksi</th></tr>'
- for u,role in rows:
-  e=html.escape(u,quote=True); body+='<tr><td>'+e+'</td><td>'+html.escape(role)+'</td><td><form method="post" action="/users/delete"><input type="hidden" name="username" value="'+e+'"><button>Hapus</button></form></td></tr>'
- return HTMLResponse(page('Hak Akses',body+'</table></section>'))
+ with engine.connect() as c: rows=c.execute(text('SELECT username,role,CASE WHEN EXISTS (SELECT 1 FROM disabled_users d WHERE d.username=app_users.username) THEN 1 ELSE 0 END FROM app_users ORDER BY username')).fetchall()
+ body='<section><p>Admin: akses penuh. Operator: sinkronisasi dan laporan tanpa pengaturan koneksi. Viewer: laporan saja. EXIM: laporan dan dokumen BC. Untuk reset password atau mengubah role, isi username yang sama dan password baru.</p><form method="post" action="/users"><label>Username<input name="username" required maxlength="80"></label><label>Password baru<input name="password" type="password" required minlength="12"></label><label>Hak akses<select name="role"><option value="viewer">Viewer</option><option value="operator">Operator</option><option value="exim">EXIM</option></select></label><button>Simpan pengguna</button></form><table><tr><th>User</th><th>Role</th><th>Status</th><th>Aksi</th></tr>'
+ for u,role,disabled in rows:
+  e=html.escape(u,quote=True); body+='<tr><td>'+e+'</td><td>'+html.escape(role)+'</td><td>'+('Nonaktif' if disabled else 'Aktif')+'</td><td><form method="post" action="/users/toggle"><input type="hidden" name="username" value="'+e+'"><button>'+('Aktifkan' if disabled else 'Nonaktifkan')+'</button></form><form method="post" action="/users/delete"><input type="hidden" name="username" value="'+e+'"><button>Hapus</button></form></td></tr>'
+ return HTMLResponse(page('Manajemen User',body+'</table></section>'))
 @app.post('/users',dependencies=[Depends(auth)])
 def save_user(r:Request,username:str=Form(...),password:str=Form(...),role:str=Form(...)):
  guard(r)
@@ -482,12 +525,12 @@ def save_user(r:Request,username:str=Form(...),password:str=Form(...),role:str=F
  if not re.fullmatch(r'[A-Za-z0-9_.-]{1,80}',username) or username.lower()=='admin' or not 12<=len(password)<=256 or role not in ('viewer','operator','exim'): raise HTTPException(400,'Data pengguna tidak valid')
  salt=secrets.token_hex(16)
  with engine.begin() as c:
-  c.execute(text('INSERT INTO app_users VALUES (:u,:s,:d,:r) ON CONFLICT(username) DO UPDATE SET salt=:s,digest=:d,role=:r'),{'u':username,'s':salt,'d':password_hash(password,salt),'r':role}); audit(c,'save user '+username)
+  c.execute(text('INSERT INTO app_users VALUES (:u,:s,:d,:r) ON CONFLICT(username) DO UPDATE SET salt=:s,digest=:d,role=:r'),{'u':username,'s':salt,'d':password_hash(password,salt),'r':role}); audit(c,'save user '+username); c.execute(text('DELETE FROM login_sessions WHERE username=:u'),{'u':username})
  return RedirectResponse('/users',303)
 @app.post('/users/delete',dependencies=[Depends(auth)])
 def delete_user(r:Request,username:str=Form(...)):
  guard(r)
- with engine.begin() as c: c.execute(text('DELETE FROM app_users WHERE username=:u'),{'u':username}); audit(c,'delete user '+username)
+ with engine.begin() as c: c.execute(text('DELETE FROM app_users WHERE username=:u'),{'u':username}); audit(c,'delete user '+username); c.execute(text('DELETE FROM login_sessions WHERE username=:u'),{'u':username}); c.execute(text('DELETE FROM disabled_users WHERE username=:u'),{'u':username})
  return RedirectResponse('/users',303)
 
 with engine.begin() as c:
@@ -537,3 +580,12 @@ async def customs_save(r:Request):
 def customs_audit():
  with engine.connect() as c: rows=c.execute(text('SELECT * FROM customs_audit ORDER BY stamp DESC LIMIT 500')).fetchall()
  return HTMLResponse(page('Riwayat Dokumen BC','<section><table><tr><th>Waktu UTC</th><th>Pengguna</th><th>Referensi</th><th>Sebelum</th><th>Sesudah</th></tr>'+''.join('<tr>'+''.join('<td>'+html.escape(str(v))+'</td>' for v in row)+'</tr>' for row in rows)+'</table></section>'))
+
+@app.post('/users/toggle',dependencies=[Depends(auth)])
+def toggle_user(r:Request,username:str=Form(...)):
+ guard(r)
+ with engine.begin() as c:
+  if not c.execute(text('SELECT username FROM app_users WHERE username=:u'),{'u':username}).scalar(): raise HTTPException(404,'User tidak ditemukan')
+  if c.execute(text('DELETE FROM disabled_users WHERE username=:u'),{'u':username}).rowcount==0: c.execute(text('INSERT INTO disabled_users VALUES (:u)'),{'u':username})
+  c.execute(text('DELETE FROM login_sessions WHERE username=:u'),{'u':username}); audit(c,'toggle user '+username)
+ return RedirectResponse('/users',303)
