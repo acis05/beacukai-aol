@@ -309,17 +309,21 @@ def home(r:Request):
  db=selected_db()
  esc=lambda x:html.escape(str(x))
  stats=''.join(f'<article class="metric"><small>{label}</small><strong>{value:,}</strong></article>' for label,value in zip(['Master barang','Baris mutasi lokal','Barang belum diklasifikasi'],counts))
- body='<div class="metrics">'+stats+'</div><section id="integrasi"><h2>Integrasi Accurate Online</h2><p>Status OAuth: '+('Token tersimpan' if connected else 'Belum terhubung')+' · Database: '+esc(db or 'Belum dipilih')+'</p><div class="actions"><a class="btn" href="/oauth/start">Hubungkan Accurate</a><a class="btn secondary" href="/databases">Pilih database</a><form method="post" action="/sync/items"><button>Sinkron master barang</button></form></div><h3>Preview transaksi API (uji baca)</h3><p>Endpoint GET terkonfirmasi; mapping detail masih perlu validasi. Preview tidak mengubah transaksi atau laporan.</p><div class="actions">'+''.join(preview_form(k,v) for k,v in MODULES.items())+'</div></section>'
- body+='<section><a class="btn" href="/stock-history">Preview histori stok 7 hari</a></section>'+sync_panel()
- body+='<section><h2>Sinkron Hasil Stok Opname</h2><p>Ambil hasil fisik dari Accurate. Pilih periode laporan.</p><form method="post" action="/sync/opname"><label>Mulai<input type="date" name="start" required></label><label>Sampai<input type="date" name="end" required></label><button>Sinkron Hasil Opname</button></form></section>'
- if r.state.role=='admin':
-  body+='<section><h2>Hak Akses</h2><a class="btn" href="/users">Kelola pengguna</a></section>'
-  body=body.replace('<a class="btn secondary" href="/databases">Pilih database</a>',('<a class="btn secondary" href="/databases">Pilih database</a>' if connected else '')+'<form method="post" action="/disconnect"><button>Putuskan Data Accurate</button></form>')
-  if not connected: body=body.replace('<form method="post" action="/sync/items"><button>Sinkron master barang</button></form>','')
- else:
-  body=body.replace('<a class="btn secondary" href="/databases">Pilih database</a>','').replace('<a class="btn" href="/oauth/start">Hubungkan Accurate</a>','')
-  if r.state.role in ('viewer','exim'): body='<div class="metrics">'+stats+'</div>'
-
+ body='<div class="metrics">'+stats+'</div>'
+ if r.state.role in ('admin','operator'):
+  body+='<section id="integrasi"><h2>Integrasi Accurate Online</h2><p>Status OAuth: '+('Token tersimpan' if connected else 'Belum terhubung')+' · Database: '+esc(db or 'Belum dipilih')+'</p><div class="actions">'
+  if r.state.role=='admin':
+   body+='<a class="btn" href="/oauth/start">Hubungkan Accurate</a>'
+   if connected: body+='<a class="btn secondary" href="/databases">Pilih database</a><a class="btn secondary" href="/disconnect">Putuskan Data Accurate</a>'
+   elif any(counts): body+='<a class="btn secondary" href="/disconnect">Reset data lokal Accurate</a>'
+  if db: body+='<form method="post" action="/sync/items"><button>Sinkron master barang</button></form>'
+  body+='</div>'
+  if db: body+='<h3>Preview transaksi API (uji baca)</h3><div class="actions">'+''.join(preview_form(k,v) for k,v in MODULES.items())+'</div>'
+  body+='</section>'
+  if db:
+   body+='<section><a class="btn" href="/stock-history">Preview histori stok 7 hari</a></section>'+sync_panel()
+   body+='<section><h2>Sinkron Hasil Stok Opname</h2><form method="post" action="/sync/opname"><label>Mulai<input type="date" name="start" required></label><label>Sampai<input type="date" name="end" required></label><button>Sinkron Hasil Opname</button></form></section>'
+ if r.state.role=='admin': body+='<section><h2>Hak Akses</h2><a class="btn" href="/users">Kelola pengguna</a></section>'
  if r.state.role in ('admin','exim'): body+='<section><h2>Dokumen Kepabeanan</h2><a class="btn" href="/customs">Kelola Dokumen BC</a></section>'
  body+='<section id="laporan"><h2>7 laporan Bea Cukai</h2><p class="notice">Draft — belum tervalidasi. Laporan menggunakan mutasi lokal. Gunakan sinkronisasi transaksi. Dokumen BC dikelola melalui menu Dokumen Kepabeanan. Saldo awal belum tervalidasi.</p><div class="reports">'+''.join(f'<form class="report" action="/report/{i}"><small>LAPORAN {i:02}</small><h3>{name}</h3><label>Mulai<input type="date" name="start" required></label><label>Sampai<input type="date" name="end" required></label><button>Lihat laporan</button></form>' for i,name in enumerate(NAMES,1))+'</div></section>'
  return page('Dashboard',body)
@@ -523,15 +527,23 @@ def sync_opname(r:Request,start:date=Form(...),end:date=Form(...)):
  except Exception as e:
   return HTMLResponse(page('Sinkron opname gagal','<section><p>'+html.escape(str(e) if isinstance(e,ValueError) else type(e).__name__)+'</p><p>Periksa scope stock_opname_result_view dan detail API.</p><a href="/">Kembali</a></section>'),status_code=502)
 
+RESET_TABLES=('bc_source','bc','movement_meta','movement_cost','opname','movements','accurate_categories','items')
+@app.get('/disconnect',dependencies=[Depends(auth)])
+def disconnect_page(r:Request):
+ return HTMLResponse(page('Putuskan Data Accurate','<section><h2>Putuskan koneksi saja</h2><p>Data laporan dan dokumen BC tetap tersimpan.</p><form method="post" action="/disconnect"><button name="mode" value="keep">Putuskan koneksi saja</button></form></section><section><h2>Putuskan koneksi &amp; reset data</h2><p class="notice">Seluruh master, mutasi, opname dan dokumen BC lokal akan dihapus permanen. Backup PostgreSQL terlebih dahulu dan hentikan sinkronisasi. Akun pengguna dan transaksi asli Accurate tidak dihapus. Riwayat audit dipertahankan.</p><form method="post" action="/disconnect"><label>Ketik RESET untuk konfirmasi<input name="confirm" required autocomplete="off" pattern="RESET"></label><button style="background:#a52c35" name="mode" value="reset">Putuskan &amp; reset data</button></form><p><a href="/">Batal</a></p></section>'))
 @app.post('/disconnect',dependencies=[Depends(auth)])
-def disconnect(r:Request):
+def disconnect(r:Request,mode:str=Form('keep'),confirm:str=Form('')):
  guard(r)
+ if mode not in ('keep','reset') or (mode=='reset' and confirm!='RESET'): raise HTTPException(400,'Konfirmasi reset tidak sesuai')
  with engine.begin() as c:
-  if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings IN SHARE ROW EXCLUSIVE MODE'))
+  if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings, items, movements, bc, opname, movement_meta, movement_cost, accurate_categories, bc_source IN SHARE ROW EXCLUSIVE MODE'))
   old=c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar()
-  if old:
+  if mode=='keep' and old:
    c.execute(text("INSERT INTO settings VALUES ('bound_db_id',:v) ON CONFLICT(k) DO NOTHING"),{'v':old})
-  c.execute(text("DELETE FROM settings WHERE k IN ('token','db_id')")); audit(c,'disconnect Accurate')
+  if mode=='reset':
+   for table in RESET_TABLES: c.execute(text('DELETE FROM '+table))
+   c.execute(text("DELETE FROM settings WHERE k='bound_db_id'"))
+  c.execute(text("DELETE FROM settings WHERE k IN ('token','db_id')")); audit(c,'disconnect Accurate '+mode+' by '+r.state.username)
  r.session.pop('state',None)
  return RedirectResponse('/',303)
 @app.get('/users',dependencies=[Depends(auth)])
