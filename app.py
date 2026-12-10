@@ -177,7 +177,7 @@ def api(url,headers,params=None):
  if not d.get('s'): raise HTTPException(502,'Accurate menolak permintaan')
  return d
 def selected_db():
- with engine.connect() as c: return c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar()
+ with engine.connect() as c: return c.execute(text("SELECT v FROM settings WHERE k='db_id' AND EXISTS (SELECT 1 FROM settings WHERE k='token')")).scalar()
 def available_dbs():
  return api('https://account.accurate.id/api/db-list.do',{'Authorization':'Bearer '+token()})['d']
 @app.get('/databases',response_class=HTMLResponse,dependencies=[Depends(auth)])
@@ -191,7 +191,8 @@ async def select_database(r:Request):
  if db_id not in {str(d['id']) for d in available_dbs()}: raise HTTPException(403,'Database tidak diizinkan')
  with engine.begin() as c:
   if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings, items, movements, bc IN SHARE ROW EXCLUSIVE MODE'))
-  old=c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar()
+  old=c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar() or c.execute(text("SELECT v FROM settings WHERE k='bound_db_id'")).scalar()
+  if not c.execute(text("SELECT v FROM settings WHERE k='token'")).scalar(): raise HTTPException(409,'Hubungkan Accurate dahulu')
   if old!=db_id and any(c.execute(text('SELECT COUNT(*) FROM '+t)).scalar() for t in ('items','movements','bc')): raise HTTPException(409,'Data lokal sudah ada. Jangan mencampur perusahaan; gunakan database PostgreSQL baru atau migrasi terverifikasi.')
   c.execute(text("INSERT INTO settings VALUES ('db_id',:v) ON CONFLICT(k) DO UPDATE SET v=:v"),{'v':db_id}); audit(c,'select database '+db_id)
  return RedirectResponse('/',303)
@@ -313,7 +314,8 @@ def home(r:Request):
  body+='<section><h2>Sinkron Hasil Stok Opname</h2><p>Ambil hasil fisik dari Accurate. Pilih periode laporan.</p><form method="post" action="/sync/opname"><label>Mulai<input type="date" name="start" required></label><label>Sampai<input type="date" name="end" required></label><button>Sinkron Hasil Opname</button></form></section>'
  if r.state.role=='admin':
   body+='<section><h2>Hak Akses</h2><a class="btn" href="/users">Kelola pengguna</a></section>'
-  body=body.replace('<a class="btn secondary" href="/databases">Pilih database</a>','<a class="btn secondary" href="/databases">Pilih database</a><form method="post" action="/disconnect"><button>Putuskan Data Accurate</button></form>')
+  body=body.replace('<a class="btn secondary" href="/databases">Pilih database</a>',('<a class="btn secondary" href="/databases">Pilih database</a>' if connected else '')+'<form method="post" action="/disconnect"><button>Putuskan Data Accurate</button></form>')
+  if not connected: body=body.replace('<form method="post" action="/sync/items"><button>Sinkron master barang</button></form>','')
  else:
   body=body.replace('<a class="btn secondary" href="/databases">Pilih database</a>','').replace('<a class="btn" href="/oauth/start">Hubungkan Accurate</a>','')
   if r.state.role in ('viewer','exim'): body='<div class="metrics">'+stats+'</div>'
@@ -525,7 +527,12 @@ def sync_opname(r:Request,start:date=Form(...),end:date=Form(...)):
 def disconnect(r:Request):
  guard(r)
  with engine.begin() as c:
-  c.execute(text("DELETE FROM settings WHERE k='token'")); audit(c,'disconnect Accurate')
+  if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings IN SHARE ROW EXCLUSIVE MODE'))
+  old=c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar()
+  if old:
+   c.execute(text("INSERT INTO settings VALUES ('bound_db_id',:v) ON CONFLICT(k) DO NOTHING"),{'v':old})
+  c.execute(text("DELETE FROM settings WHERE k IN ('token','db_id')")); audit(c,'disconnect Accurate')
+ r.session.pop('state',None)
  return RedirectResponse('/',303)
 @app.get('/users',dependencies=[Depends(auth)])
 def users():
@@ -582,7 +589,7 @@ async def customs_save(r:Request):
  if not refs or not dt or not dn or len(dt)>40 or len(dn)>120: raise HTTPException(400,'Pilih barang dan lengkapi dokumen BC')
  with engine.begin() as c:
   if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings, movements, bc IN SHARE ROW EXCLUSIVE MODE'))
-  db=c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar()
+  db=c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar() or c.execute(text("SELECT v FROM settings WHERE k='bound_db_id'")).scalar()
   for ref in refs:
    if not db or not ref.startswith(f'AOL:{db}:') or not c.execute(text("SELECT ref FROM movements WHERE ref=:r"),{'r':ref}).scalar(): raise HTTPException(400,'Referensi transaksi tidak valid')
    old=c.execute(text('SELECT doc_type,doc_no,doc_date FROM bc WHERE ref=:r'),{'r':ref}).fetchone()

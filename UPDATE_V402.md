@@ -1,0 +1,1 @@
+Disconnect clears local token and active database, retaining bound_db_id to prevent mixing company data. No remote token revocation. Existing reports and accounts remain. Reconnect to the same company. Do not run disconnect during active synchronization.
