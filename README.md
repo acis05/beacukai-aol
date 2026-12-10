@@ -1,4 +1,4 @@
-# AOLINX Bea Cukai Reports KB — MVP pengujian
+# BeaBridge.id KB — MVP pengujian
 Belum siap untuk akses resmi Bea Cukai. Tidak ada koneksi live yang diuji.
 
 ## Instalasi

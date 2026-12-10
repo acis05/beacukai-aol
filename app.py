@@ -41,7 +41,7 @@ if len(session_secret)<32 or session_secret.startswith(('change-me','ISI_','GANT
  raise RuntimeError('SESSION_SECRET wajib acak, minimal 32 karakter; lihat RAILWAY.md')
 key=HKDF(algorithm=hashes.SHA256(),length=32,salt=None,info=b'it-inventory/oauth-storage/v1').derive(session_secret.encode())
 fernet=Fernet(base64.urlsafe_b64encode(key))
-app=FastAPI(title="AOLINX Bea Cukai Reports"); basic=HTTPBasic()
+app=FastAPI(title="BeaBridge.id"); basic=HTTPBasic()
 app.add_middleware(SessionMiddleware,secret_key=session_secret,https_only=os.getenv('HTTPS_ONLY')=='true')
 db_url=os.getenv('DATABASE_URL','sqlite:///inventory.db')
 if db_url.startswith(('postgres://','postgresql://')):
