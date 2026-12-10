@@ -71,12 +71,28 @@ def canonical_origin(value):
   scheme=u.scheme.lower(); host=u.hostname.lower()
   return scheme+'://'+host+(':'+str(port) if port and port != (443 if scheme=='https' else 80) else '')
  except (ValueError,AttributeError): return None
+# Explicit public domain: do not derive trust from Host or proxy headers.
+OFFICIAL_ORIGIN = 'https://app.beabridge.id'
+def allowed_origins():
+ allowed = {OFFICIAL_ORIGIN}
+ configured = canonical_origin(os.getenv('PUBLIC_ORIGIN',''))
+ if configured and (configured.startswith('https://') or (not os.getenv('RAILWAY_ENVIRONMENT') and configured.startswith(('http://localhost','http://127.0.0.1')))):
+  allowed.add(configured)
+ return allowed
+
 def guard(r:Request):
- allowed=canonical_origin(os.getenv('PUBLIC_ORIGIN','').strip() or str(r.base_url))
- origin=r.headers.get('origin')
+ origin = r.headers.get('origin')
  if origin is None:
-  ref=urlparse(r.headers.get('referer','')); origin=ref.scheme+'://'+ref.netloc
- if not allowed or canonical_origin(origin)!=allowed: raise HTTPException(403,'Origin tidak sesuai. Buka aplikasi melalui domain resmi dan login kembali.')
+  try:
+   ref = urlparse(r.headers.get('referer',''))
+   origin = ref.scheme+'://'+ref.netloc
+  except ValueError:
+   origin = ''
+ # Never accept a foreign or opaque Origin, even with a valid session.
+ if canonical_origin(origin) not in allowed_origins():
+  import logging
+  logging.getLogger('uvicorn.error').warning('Origin rejected: path=%s origin_present=%s referer_present=%s', r.url.path, 'origin' in r.headers, 'referer' in r.headers)
+  raise HTTPException(403,'Origin tidak sesuai. Pastikan alamat HTTPS resmi dan sertifikat valid, lalu buka ulang halaman login.')
 async def auth(r:Request):
  sid=r.session.get('sid',''); role=None; username=None
  with engine.connect() as c:
