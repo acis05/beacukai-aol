@@ -281,6 +281,9 @@ def upload(r:Request,table:str,file:UploadFile=File(...)):
  except Exception as e: raise HTTPException(400,'Import gagal pada baris '+str(locals().get('i',1))+': '+(str(e) if isinstance(e,ValueError) else type(e).__name__)) from e
  return RedirectResponse('/',303)
 NAMES=['Pemasukan Barang','Pengeluaran Barang','Mutasi Bahan Baku dan Penolong','Mutasi Barang Jadi','Posisi WIP','Mutasi Mesin dan Peralatan','Mutasi Scrap']
+# Shared report filter: any non-blank customs field qualifies.
+BC_PRESENT = "(NULLIF(TRIM(COALESCE(b.doc_type,'')), '') IS NOT NULL OR NULLIF(TRIM(COALESCE(b.doc_no,'')), '') IS NOT NULL OR NULLIF(TRIM(COALESCE(b.doc_date,'')), '') IS NOT NULL)"
+
 def report(n,start,end):
  if n not in range(1,8) or start>end: raise HTTPException(400,'Filter salah')
  with engine.connect() as c:
@@ -292,6 +295,12 @@ def report(n,start,end):
   if n in (3,4):
    p['label']='bahan baku' if n==3 else 'barang jadi'
    sql=sql.replace("WHERE (i.category=:cat OR (:cat='BB' AND i.category='BP'))", "JOIN accurate_categories ac ON ac.code=i.code WHERE LOWER(TRIM(ac.label))=:label")
+  if n<=2:
+   sql=sql.replace(' ORDER BY m.day,m.ref', ' AND '+BC_PRESENT+' ORDER BY m.day,m.ref')
+  else:
+   # Filter individual movements before aggregation, including opening balance.
+   sql=sql.replace('LEFT JOIN movements m ON m.code=i.code', 'JOIN movements m ON m.code=i.code JOIN bc b ON b.ref=m.ref')
+   sql=sql.replace(' GROUP BY i.code,i.name,i.unit', ' AND m.day<=:b AND '+BC_PRESENT+' GROUP BY i.code,i.name,i.unit')
   rows=c.execute(text(sql),p).fetchall()
   if n>=3:
    headers+=['Hasil Opname','Selisih']
@@ -315,7 +324,7 @@ def view(n:int,start:date,end:date,download:bool=False):
  dates=date_columns(h)
  rows=[tuple(report_date(v,display=True) if i in dates else v for i,v in enumerate(row)) for row in rows]
  esc=lambda x:html.escape(format(x,',.2f').rstrip('0').rstrip('.').translate(str.maketrans(',.','.,')) if isinstance(x,(Decimal,float)) else str(x if x is not None else ''))
- return HTMLResponse(page(NAMES[n-1],'<section><p>Draft dokumen BC otomatis dari deskripsi transaksi atau koreksi manual — belum tervalidasi. Nilai barang: cost transaksi jika tersedia. Opname: hasil terakhir dalam periode; kosong jika tidak tersedia atau beberapa dokumen pada tanggal terakhir.</p><p>'+esc(diagnostic)+'</p>'+('<p class="notice">Kategori Accurate: '+('Bahan Baku' if n==3 else 'Barang Jadi')+'. Sumber: histori transaksi lokal hasil sinkronisasi Accurate; saldo awal belum tervalidasi. <a href="/stock-history">Preview histori API 7 hari</a>.</p>' if n in (3,4) else '')+'<a class="btn secondary" href="/#sinkron">Sinkronisasi transaksi</a> '+('<p class="notice">Tidak ada mutasi lokal sesuai periode/kategori. Periksa hasil sinkronisasi, tanggal transaksi, master dan satuan barang.</p>' if not rows else '')+'<a href="?start='+str(start)+'&end='+str(end)+'&download=true">Excel</a><table border=1 cellpadding=8><tr>'+''.join('<th>'+esc(x)+'</th>' for x in h)+'</tr>'+''.join('<tr>'+''.join('<td>'+esc(x)+'</td>' for x in row)+'</tr>' for row in rows)+'</table></section>'))
+ return HTMLResponse(page(NAMES[n-1],'<section><p>Draft — hanya mutasi dengan minimal satu isian Jenis BC, Nomor BC atau Tanggal BC. Saldo laporan 3–7 dihitung dari mutasi ber-BC saja; bukan saldo stok keseluruhan. Nilai barang: cost transaksi jika tersedia. Opname: hasil terakhir dalam periode; kosong jika tidak tersedia atau beberapa dokumen pada tanggal terakhir.</p><p>'+esc(diagnostic)+'</p>'+('<p class="notice">Kategori Accurate: '+('Bahan Baku' if n==3 else 'Barang Jadi')+'. Sumber: histori transaksi lokal hasil sinkronisasi Accurate; saldo awal belum tervalidasi. <a href="/stock-history">Preview histori API 7 hari</a>.</p>' if n in (3,4) else '')+'<a class="btn secondary" href="/#sinkron">Sinkronisasi transaksi</a> '+('<p class="notice">Tidak ada mutasi ber-BC sesuai periode/kategori. Periksa dokumen kepabeanan dan hasil sinkronisasi.</p>' if not rows else '')+'<a href="?start='+str(start)+'&end='+str(end)+'&download=true">Excel</a><table border=1 cellpadding=8><tr>'+''.join('<th>'+esc(x)+'</th>' for x in h)+'</tr>'+''.join('<tr>'+''.join('<td>'+esc(x)+'</td>' for x in row)+'</tr>' for row in rows)+'</table></section>'))
 @app.get('/',response_class=HTMLResponse,dependencies=[Depends(auth)])
 def home(r:Request):
  with engine.connect() as c:
