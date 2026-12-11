@@ -1,4 +1,7 @@
-import os, secrets, io, time, html, base64
+import os, secrets, io, time, html, base64, json, threading
+from contextvars import ContextVar
+from datetime import timedelta
+from fastapi.responses import JSONResponse
 from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.fernet import InvalidToken
@@ -171,9 +174,20 @@ def start(r:Request):
 @app.get('/oauth/callback',dependencies=[Depends(auth)])
 def callback(r:Request,code:str,state:str):
  if not secrets.compare_digest(r.session.pop('state',''),state): raise HTTPException(400,'State salah')
- save_token(token_request({'grant_type':'authorization_code','code':code,'redirect_uri':os.environ['ACCURATE_REDIRECT_URI']})); return RedirectResponse('/databases')
+ with engine.begin() as c:
+  ensure_idle(c)
+  save_token(token_request({'grant_type':'authorization_code','code':code,'redirect_uri':os.environ['ACCURATE_REDIRECT_URI']})); return RedirectResponse('/databases')
 def api(url,headers,params=None):
- r=httpx.get(url,headers=headers,params=params,timeout=30); r.raise_for_status(); d=r.json()
+ for attempt in range(4):
+  try:
+   r=httpx.get(url,headers=headers,params=params,timeout=30); r.raise_for_status(); break
+  except (httpx.TransportError,httpx.HTTPStatusError) as e:
+   if isinstance(e,httpx.HTTPStatusError) and e.response.status_code not in (429,500,502,503,504): raise
+   if attempt==3: raise
+   time.sleep(2**attempt)
+ d=r.json()
+ job=active_job.get(None)
+ if job: job_tick(job)
  if not d.get('s'): raise HTTPException(502,'Accurate menolak permintaan')
  return d
 def selected_db():
@@ -190,18 +204,18 @@ async def select_database(r:Request):
  guard(r); form=await r.form(); db_id=str(form.get('db_id',''))
  if db_id not in {str(d['id']) for d in available_dbs()}: raise HTTPException(403,'Database tidak diizinkan')
  with engine.begin() as c:
+  ensure_idle(c)
   if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings, items, movements, bc IN SHARE ROW EXCLUSIVE MODE'))
   old=c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar() or c.execute(text("SELECT v FROM settings WHERE k='bound_db_id'")).scalar()
   if not c.execute(text("SELECT v FROM settings WHERE k='token'")).scalar(): raise HTTPException(409,'Hubungkan Accurate dahulu')
   if old!=db_id and any(c.execute(text('SELECT COUNT(*) FROM '+t)).scalar() for t in ('items','movements','bc')): raise HTTPException(409,'Data lokal sudah ada. Jangan mencampur perusahaan; gunakan database PostgreSQL baru atau migrasi terverifikasi.')
   c.execute(text("INSERT INTO settings VALUES ('db_id',:v) ON CONFLICT(k) DO UPDATE SET v=:v"),{'v':db_id}); audit(c,'select database '+db_id)
  return RedirectResponse('/',303)
-@app.post('/sync/items',dependencies=[Depends(auth)])
-def sync(r:Request):
- guard(r); db_id=selected_db()
+def sync_internal(r:Request):
+ db_id=selected_db()
  if not db_id: raise HTTPException(409,'Pilih database Accurate dahulu')
  h={'Authorization':'Bearer '+token()}; d=api('https://account.accurate.id/api/open-db.do',h,{'id':db_id}); host=d['host']; u=urlparse(host)
- if u.scheme!='https' or not u.hostname or not u.hostname.endswith('.accurate.id'): raise HTTPException(502,'Host tidak valid')
+ if u.scheme!='https' or not u.hostname or not u.hostname.endswith('.accurate.id') or u.username or u.password or u.query or u.fragment: raise HTTPException(502,'Host tidak valid')
  h['X-Session-ID']=d['session']
  from master_sync import master_rows
  def get(path,params): return api(host.rstrip('/')+'/accurate/api/'+path,h,params)
@@ -210,14 +224,16 @@ def sync(r:Request):
  with engine.begin() as c:
   if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings, items, movements IN SHARE ROW EXCLUSIVE MODE'))
   if c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar()!=db_id: raise HTTPException(409,'Database berubah')
+  new_count=0
   for x in rows:
-   old=c.execute(text('SELECT unit FROM items WHERE code=:code'),x).scalar()
+   existing=c.execute(text('SELECT unit FROM items WHERE code=:code'),x).fetchone()
+   new_count+=int(existing is None)
+   old=existing[0] if existing else None
    if old and x['unit'] and old.casefold()!=x['unit'].casefold() and c.execute(text('SELECT COUNT(*) FROM movements WHERE code=:code'),x).scalar(): raise HTTPException(409,'Satuan berubah untuk '+x['code']+'; rekonsiliasi dahulu')
    c.execute(text('INSERT INTO items(code,name,category,unit) VALUES (:code,:name,:category,:unit) ON CONFLICT(code) DO UPDATE SET name=:name,category=COALESCE(:category,items.category),unit=COALESCE(:unit,items.unit)'),x)
    c.execute(text('INSERT INTO accurate_categories(code,label) VALUES (:code,:label) ON CONFLICT(code) DO UPDATE SET label=:label'),x)
   audit(c,'sync items '+str(len(rows)))
- esc=lambda x:html.escape(str(x or 'Belum dikenali'))
- return HTMLResponse(page('Hasil sinkron master','<section><p>Master: '+str(len(rows))+'; satuan belum terbaca: '+str(sum(not x['unit'] for x in rows))+'; kategori BC belum dikenali otomatis: '+str(sum(not x['category'] for x in rows))+'</p><table><tr><th>Kode</th><th>Nama</th><th>Kategori Accurate</th><th>Kategori BC otomatis</th><th>Satuan</th></tr>'+''.join('<tr>'+''.join('<td>'+esc(x[k])+'</td>' for k in ('code','name','label','category','unit'))+'</tr>' for x in rows)+'</table><a href="/">Kembali</a></section>'))
+ return HTMLResponse(page('Hasil sinkron master','<section><p>Master tersimpan/diperbarui: '+str(len(rows))+'; baru: '+str(new_count)+'; diperbarui: '+str(len(rows)-new_count)+'; satuan belum terbaca: '+str(sum(not x['unit'] for x in rows))+'; kategori BC belum dikenali otomatis: '+str(sum(not x['category'] for x in rows))+'</p></section>'))
 
 CATS=['BB','BP','FG','WIP','ASET','SCRAP']; KINDS=['IN','OUT','PROD','TRANSFER','ADJ','OPEN']
 HEADERS={'items':['code','name','category','unit'],'movements':['ref','day','code','qty','kind'],'bc':['ref','doc_type','doc_no','doc_date']}
@@ -317,7 +333,7 @@ def home(r:Request):
    if connected: body+='<a class="btn secondary" href="/databases">Pilih database</a><a class="btn secondary" href="/disconnect">Putuskan Data Accurate</a>'
    elif any(counts): body+='<a class="btn secondary" href="/disconnect">Reset data lokal Accurate</a>'
   if db: body+='<form method="post" action="/sync/items"><button>Sinkron master barang</button></form>'
-  body+='</div>'
+  body+='<a class="btn secondary" href="/sync/jobs">Riwayat sinkronisasi</a></div>'
   if db: body+='<h3>Preview transaksi API (uji baca)</h3><div class="actions">'+''.join(preview_form(k,v) for k,v in MODULES.items())+'</div>'
   body+='</section>'
   if db:
@@ -425,11 +441,9 @@ from sync_inventory import collect, MODULES as SYNC_MODULES
 from bc_mapping import apply_bc
 
 def sync_panel():
- return '<section id="sinkron"><h2>Sinkronisasi transaksi Accurate</h2><p class="notice">Mode draft: penerimaan/pengiriman diasumsikan mutasi eksternal; validasi kepabeanan tetap diperlukan. Penyesuaian belum diposting otomatis. Jangan sinkronkan periode yang sudah diimport manual.</p><form id="batch-sync" method="post" action="/sync/transactions"><label>Mulai<input type="date" name="start" required></label><label>Sampai<input type="date" name="end" required></label><label>Modul<select name="module"><option value="all">Semua transaksi</option>'+''.join('<option value="'+k+'">'+MODULES[k]+'</option>' for k in SYNC_MODULES)+'</select></label><label><input type="checkbox" name="confirm" value="yes" required> Saya sudah memeriksa klasifikasi, satuan, dan tidak ada duplikasi import manual.</label><label><input type="checkbox" name="unfiltered" value="yes"> Diagnostik: baca semua halaman tanpa filter tanggal API (tanggal disaring lokal)</label><button>Sinkronisasi transaksi</button></form><p id="batch-status" role="status"></p><div id="batch-results"></div></section>' + BATCH_SCRIPT
+ return '<section id="sinkron"><h2>Sinkronisasi transaksi Accurate</h2><p class="notice">Mode draft: penerimaan/pengiriman diasumsikan mutasi eksternal; validasi kepabeanan tetap diperlukan. Penyesuaian belum diposting otomatis. Jangan sinkronkan periode yang sudah diimport manual.</p><form id="batch-sync" method="post" action="/sync/transactions"><label>Mulai<input type="date" name="start" required></label><label>Sampai<input type="date" name="end" required></label><label>Modul<select name="module"><option value="all">Semua transaksi</option>'+''.join('<option value="'+k+'">'+MODULES[k]+'</option>' for k in SYNC_MODULES)+'</select></label><label><input type="checkbox" name="confirm" value="yes" required> Saya sudah memeriksa klasifikasi, satuan, dan tidak ada duplikasi import manual.</label><label><input type="checkbox" name="unfiltered" value="yes"> Diagnostik: baca semua halaman tanpa filter tanggal API (tanggal disaring lokal)</label><button>Sinkronisasi transaksi</button></form><p id="batch-status" role="status"></p><div id="batch-results"></div></section>'
 
-@app.post('/sync/transactions',dependencies=[Depends(auth)])
-def sync_transactions(r:Request,start:date=Form(...),end:date=Form(...),module:str=Form(...),confirm:str=Form(''),unfiltered:str=Form('')):
- guard(r)
+def sync_transactions_internal(r:Request,start:date=Form(...),end:date=Form(...),module:str=Form(...),confirm:str=Form(''),unfiltered:str=Form('')):
  if start>end or confirm!='yes' or module not in (*SYNC_MODULES,'all'): return HTMLResponse(page('Periksa sinkronisasi','<section><p class="notice">Tanggal mulai harus sebelum atau sama dengan tanggal akhir, modul valid dan konfirmasi wajib dicentang.</p><a href="/#sinkron">Kembali</a></section>'),status_code=400)
  db_id=selected_db()
  if not db_id: raise HTTPException(409,'Pilih database dahulu')
@@ -501,9 +515,7 @@ def stock_history(page_no:int=1):
  result=api(d['host'].rstrip('/')+'/accurate/api/item/stock-mutation-history.do',h,{'sp.page':page_no,'sp.pageSize':20})
  return HTMLResponse(page('Histori stok Accurate','<section><p>Preview 7 hari terakhir; belum diposting agar tidak menggandakan mutasi.</p><pre>'+html.escape(json.dumps(result,ensure_ascii=False,indent=2))+'</pre><a href="/stock-history?page_no='+str(page_no+1)+'">Halaman berikutnya</a> · <a href="/">Kembali</a></section>'),headers={'Cache-Control':'no-store'})
 
-@app.post('/sync/opname',dependencies=[Depends(auth)])
-def sync_opname(r:Request,start:date=Form(...),end:date=Form(...)):
- guard(r)
+def sync_opname_internal(r:Request,start:date=Form(...),end:date=Form(...)):
  if start>end: raise HTTPException(400,'Periode salah')
  db_id=selected_db()
  if not db_id: raise HTTPException(409,'Pilih database dahulu')
@@ -527,7 +539,7 @@ def sync_opname(r:Request,start:date=Form(...),end:date=Form(...)):
  except Exception as e:
   return HTMLResponse(page('Sinkron opname gagal','<section><p>'+html.escape(str(e) if isinstance(e,ValueError) else type(e).__name__)+'</p><p>Periksa scope stock_opname_result_view dan detail API.</p><a href="/">Kembali</a></section>'),status_code=502)
 
-RESET_TABLES=('bc_source','bc','movement_meta','movement_cost','opname','movements','accurate_categories','items')
+RESET_TABLES=('sync_job_steps','sync_jobs','bc_source','bc','movement_meta','movement_cost','opname','movements','accurate_categories','items')
 @app.get('/disconnect',dependencies=[Depends(auth)])
 def disconnect_page(r:Request):
  return HTMLResponse(page('Putuskan Data Accurate','<section><h2>Putuskan koneksi saja</h2><p>Data laporan dan dokumen BC tetap tersimpan.</p><form method="post" action="/disconnect"><button name="mode" value="keep">Putuskan koneksi saja</button></form></section><section><h2>Putuskan koneksi &amp; reset data</h2><p class="notice">Seluruh master, mutasi, opname dan dokumen BC lokal akan dihapus permanen. Backup PostgreSQL terlebih dahulu dan hentikan sinkronisasi. Akun pengguna dan transaksi asli Accurate tidak dihapus. Riwayat audit dipertahankan.</p><form method="post" action="/disconnect"><label>Ketik RESET untuk konfirmasi<input name="confirm" required autocomplete="off" pattern="RESET"></label><button style="background:#a52c35" name="mode" value="reset">Putuskan &amp; reset data</button></form><p><a href="/">Batal</a></p></section>'))
@@ -536,6 +548,7 @@ def disconnect(r:Request,mode:str=Form('keep'),confirm:str=Form('')):
  guard(r)
  if mode not in ('keep','reset') or (mode=='reset' and confirm!='RESET'): raise HTTPException(400,'Konfirmasi reset tidak sesuai')
  with engine.begin() as c:
+  ensure_idle(c)
   if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings, items, movements, bc, opname, movement_meta, movement_cost, accurate_categories, bc_source IN SHARE ROW EXCLUSIVE MODE'))
   old=c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar()
   if mode=='keep' and old:
@@ -624,3 +637,127 @@ def toggle_user(r:Request,username:str=Form(...)):
   if c.execute(text('DELETE FROM disabled_users WHERE username=:u'),{'u':username}).rowcount==0: c.execute(text('INSERT INTO disabled_users VALUES (:u)'),{'u':username})
   c.execute(text('DELETE FROM login_sessions WHERE username=:u'),{'u':username}); audit(c,'toggle user '+username)
  return RedirectResponse('/users',303)
+
+# Persistent synchronization journal. One worker per installation, protected by PostgreSQL advisory lock.
+active_job=ContextVar('active_job',default=None)
+local_lock=threading.Lock()
+LOCK_ID=4070404
+with engine.begin() as c:
+ c.execute(text('CREATE TABLE IF NOT EXISTS sync_jobs (id VARCHAR(40) PRIMARY KEY, db VARCHAR(100), kind VARCHAR(30), args TEXT, status VARCHAR(30), done INTEGER, total INTEGER, calls INTEGER, message TEXT, created BIGINT)'))
+ c.execute(text('CREATE TABLE IF NOT EXISTS sync_job_steps (job VARCHAR(40), step INTEGER, message TEXT, PRIMARY KEY(job,step))'))
+def ensure_idle(c):
+ if engine.dialect.name=='postgresql':
+  if not c.execute(text('SELECT pg_try_advisory_xact_lock(:k)'),{'k':LOCK_ID}).scalar(): raise HTTPException(409,'Sinkronisasi sedang berjalan. Tunggu sampai selesai.')
+ elif local_lock.locked(): raise HTTPException(409,'Sinkronisasi sedang berjalan.')
+def job_tick(job):
+ with engine.begin() as c: c.execute(text('UPDATE sync_jobs SET calls=calls+1 WHERE id=:j'),{'j':job})
+def job_update(job, status, message):
+ with engine.begin() as c: c.execute(text('UPDATE sync_jobs SET status=:s,message=:m WHERE id=:j'),{'s':status,'m':message,'j':job})
+def steps(kind,args):
+ if kind=='items': yield ('Master barang',sync_internal,{}); return
+ a=date.fromisoformat(args['start']); b=date.fromisoformat(args['end'])
+ if kind=='opname': yield ('Hasil opname',sync_opname_internal,{'start':a,'end':b}); return
+ mods=SYNC_MODULES if args['module']=='all' else (args['module'],)
+ while a<=b:
+  z=b if args.get('unfiltered')=='yes' else min(b,a+timedelta(days=6))
+  for m in mods: yield (f'{a} – {z} / {m}',sync_transactions_internal,dict(start=a,end=z,module=m,confirm='yes',unfiltered=args.get('unfiltered','')))
+  if z==b: break
+  a=z+timedelta(days=1)
+def acquire_job_lock():
+ if engine.dialect.name=='postgresql':
+  c=engine.connect()
+  if c.execute(text('SELECT pg_try_advisory_lock(:k)'),{'k':LOCK_ID}).scalar(): c.commit(); return c
+  c.close(); return None
+ return True if local_lock.acquire(False) else None
+def release_job_lock(lock):
+ if lock is True: local_lock.release()
+ else:
+  try: lock.execute(text('SELECT pg_advisory_unlock(:k)'),{'k':LOCK_ID}); lock.commit()
+  finally: lock.close()
+def run_job(job,db,kind,args,lock):
+ import re
+ from html import unescape
+ ctx=active_job.set(job)
+ try:
+  with engine.connect() as c: done=c.execute(text('SELECT done FROM sync_jobs WHERE id=:j'),{'j':job}).scalar()
+  for i,(label,fn,kw) in enumerate(steps(kind,args)):
+   if i<done: continue
+   if selected_db()!=db: raise ValueError('Database berubah; sinkronisasi dihentikan')
+   job_update(job,'running',label)
+   response=fn(None,**kw)
+   raw=response.body.decode(); main=raw.split('<main>',1)[-1].split('<footer>',1)[0]
+   msg=unescape(re.sub('<[^>]+>',' ',main)); msg=' '.join(msg.split())[:12000]
+   if response.status_code>=400 or (kind=='transactions' and ('Gagal:' in msg or 'KENDALA:' in msg or 'Tidak disimpan:' in msg or 'Koneksi 0' in msg)):
+    raise ValueError(msg)
+   with engine.begin() as c:
+    c.execute(text('INSERT INTO sync_job_steps VALUES (:j,:i,:m) ON CONFLICT(job,step) DO UPDATE SET message=:m'),{'j':job,'i':i,'m':msg})
+    c.execute(text('UPDATE sync_jobs SET done=:n WHERE id=:j'),{'j':job,'n':i+1})
+  job_update(job,'completed','Sinkronisasi selesai. Periksa hasil dan validasi laporan.')
+ except Exception as e:
+  job_update(job,'failed',str(e)[:12000] if isinstance(e,ValueError) else type(e).__name__+' — periksa koneksi, izin API dan log Railway.')
+ finally:
+  active_job.reset(ctx); release_job_lock(lock)
+def launch(kind,args,resume=None):
+ lock=acquire_job_lock()
+ if lock is None: raise HTTPException(409,'Sinkronisasi lain sedang berjalan. Buka riwayat sinkronisasi.')
+ try:
+  db=selected_db()
+  if not db: raise HTTPException(409,'Pilih database Accurate dahulu')
+  job=resume or secrets.token_hex(16)
+  with engine.begin() as c:
+   c.execute(text("UPDATE sync_jobs SET status='interrupted',message='Proses terputus; dapat dilanjutkan.' WHERE status='running'"))
+   if resume:
+    row=c.execute(text('SELECT db,kind,args,status FROM sync_jobs WHERE id=:j'),{'j':job}).fetchone()
+    if not row or row[0]!=db or row[3] not in ('failed','interrupted'): raise HTTPException(409,'Pekerjaan tidak dapat dilanjutkan')
+    kind,args=row[1],json.loads(row[2]); c.execute(text("UPDATE sync_jobs SET status='running' WHERE id=:j"),{'j':job})
+   else:
+    total=1 if kind!='transactions' else (1 if args.get('unfiltered')=='yes' else ((date.fromisoformat(args['end'])-date.fromisoformat(args['start'])).days//7+1))*(len(SYNC_MODULES) if args['module']=='all' else 1)
+    c.execute(text('INSERT INTO sync_jobs VALUES (:j,:d,:k,:a,:s,0,:t,0,:m,:c)'),dict(j=job,d=db,k=kind,a=json.dumps(args),s='running',t=total,m='Menyiapkan sinkronisasi',c=int(time.time())))
+  threading.Thread(target=run_job,args=(job,db,kind,args,lock),daemon=True).start()
+ except BaseException:
+  release_job_lock(lock); raise
+ return RedirectResponse('/sync/jobs/'+job,303)
+@app.post('/sync/items',dependencies=[Depends(auth)])
+def sync(r:Request):
+ guard(r); return launch('items',{})
+@app.post('/sync/transactions',dependencies=[Depends(auth)])
+def sync_transactions(r:Request,start:date=Form(...),end:date=Form(...),module:str=Form(...),confirm:str=Form(''),unfiltered:str=Form('')):
+ guard(r)
+ if start>end or confirm!='yes' or module not in (*SYNC_MODULES,'all'): raise HTTPException(400,'Periksa periode, modul dan konfirmasi')
+ return launch('transactions',dict(start=start.isoformat(),end=end.isoformat(),module=module,unfiltered=unfiltered))
+@app.post('/sync/opname',dependencies=[Depends(auth)])
+def sync_opname(r:Request,start:date=Form(...),end:date=Form(...)):
+ guard(r)
+ if start>end: raise HTTPException(400,'Periode salah')
+ return launch('opname',dict(start=start.isoformat(),end=end.isoformat()))
+@app.post('/sync/jobs/{job}/resume',dependencies=[Depends(auth)])
+def resume_job(r:Request,job:str):
+ guard(r); return launch(None,None,job)
+@app.get('/sync/jobs',dependencies=[Depends(auth)])
+def jobs():
+ with engine.connect() as c: rows=c.execute(text('SELECT id,kind,status,done,total FROM sync_jobs ORDER BY created DESC LIMIT 100')).fetchall()
+ return HTMLResponse(page('Riwayat sinkronisasi','<section><table><tr><th>Jenis</th><th>Status</th><th>Batch</th></tr>'+''.join(f'<tr><td><a href="/sync/jobs/{x[0]}">{html.escape(x[1])}</a></td><td>{html.escape(x[2])}</td><td>{x[3]}/{x[4]}</td></tr>' for x in rows)+'</table></section>'))
+@app.get('/sync/jobs/{job}',dependencies=[Depends(auth)])
+def job_page(job:str):
+ with engine.connect() as c:
+  row=c.execute(text('SELECT kind,status,done,total,calls,message FROM sync_jobs WHERE id=:j'),{'j':job}).fetchone()
+  results=c.execute(text('SELECT message FROM sync_job_steps WHERE job=:j ORDER BY step DESC LIMIT 30'),{'j':job}).scalars().all()
+ if not row: raise HTTPException(404,'Pekerjaan tidak ditemukan')
+ kind,status,done,total,calls,message=row
+ if status=='running':
+  lock=acquire_job_lock()
+  if lock is not None:
+   try:
+    with engine.begin() as c:
+     changed=c.execute(text("UPDATE sync_jobs SET status='interrupted',message='Proses terputus; klik lanjutkan.' WHERE id=:j AND status='running'"),{'j':job}).rowcount
+    if changed: status='interrupted'; message='Proses terputus; klik lanjutkan.'
+   finally: release_job_lock(lock)
+ body=f'<section><h2>{html.escape(kind)} — {html.escape(status)}</h2><progress value="{done}" max="{max(total,1)}" style="width:100%;height:24px"></progress><p>{done}/{total} batch selesai · {calls} respons API berhasil</p><p>{html.escape(message)}</p>'
+ if status=='running': body+='<p>Halaman boleh ditutup. Status diperbarui setiap 4 detik.</p><script>setTimeout(()=>location.reload(),4000)</script>'
+ if status in ('failed','interrupted'): body+=f'<form method="post" action="/sync/jobs/{job}/resume"><button>Lanjutkan / coba ulang</button></form>'
+ body+='<a class="btn secondary" href="/sync/jobs">Riwayat</a> <a class="btn secondary" href="/">Dashboard</a></section><section><h2>Hasil batch terakhir</h2>'+''.join('<p>'+html.escape(x)+'</p>' for x in results)+'</section>'
+ return HTMLResponse(page('Status sinkronisasi',body),headers={'Cache-Control':'no-store'})
+@app.get('/favicon.ico',include_in_schema=False)
+def favicon():
+ from fastapi.responses import FileResponse
+ return FileResponse(os.path.join(os.path.dirname(__file__),'favicon.png'),media_type='image/png')
