@@ -7,7 +7,7 @@ MODULES=('receive-item','delivery-order','job-order','roll-over','item-adjustmen
 def day_of(v):
  try: return date.fromisoformat(str(v)[:10])
  except ValueError: return datetime.strptime(str(v),'%d/%m/%Y').date()
-def collect(get,module,start,end,db_id,masters,unfiltered=False):
+def collect(get,module,start,end,db_id,masters,unfiltered=False,recover=None):
  rows=[]; issues=[]; seen=set(); stats={"listed":0,"outside":0,"details":0,"mode":"tanpa filter API" if unfiltered else "filter API"}
  p=1
  while True:
@@ -25,9 +25,16 @@ def collect(get,module,start,end,db_id,masters,unfiltered=False):
    rid=e['id'];
    if rid in seen: raise PreviewError('ID berulang pada pagination')
    seen.add(rid)
-   r=get(module+'/detail.do',{'id':rid})['d']
-   stats['details']+=1
-   if str(r.get('id'))!=str(rid): raise PreviewError('ID detail berbeda')
+   try:
+    if e.get('transDate') and not start<=day_of(e['transDate'])<=end:
+     stats['outside']+=1; continue
+   except (ValueError,TypeError): pass
+   try:
+    r=get(module+'/detail.do',{'id':rid})['d']
+    stats['details']+=1
+    if str(r.get('id'))!=str(rid): raise PreviewError('ID detail berbeda')
+   except Exception as exc:
+    issues.append(f'{rid}: Detail API gagal ({type(exc).__name__})'); continue
    if r.get('approvalStatus') not in (None,'APPROVED'): issues.append(f'{rid}: status belum disetujui'); continue
    if module=='roll-over' and r.get('rollOverType')=='ACCOUNT': continue
    try:
@@ -38,6 +45,10 @@ def collect(get,module,start,end,db_id,masters,unfiltered=False):
     batch=[]; refs=set()
     for line in r['detailItem']:
      v=normalize(module,dict(r,detailItem=[line]))[0]; code=v[2]; q=v[4]; unit=v[5]
+     code=str(code)
+     if code not in masters and recover:
+      try: masters[code]=recover(code)
+      except Exception as exc: raise ValueError('Master gagal diambil: '+code+' ('+type(exc).__name__+')') from None
      if code not in masters: raise ValueError('Kode belum ada di master: '+str(code))
      master_unit, category=masters[code]
      if not master_unit: raise ValueError('Satuan master kosong: '+str(code))

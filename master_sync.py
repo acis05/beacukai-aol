@@ -15,6 +15,17 @@ def pages(get,path,params=None):
   if p>=count: break
   p+=1
 
+def master_detail(get,code):
+ r=get("item/detail.do",{"no":code})["d"]
+ if not isinstance(r,dict) or str(r.get("no"))!=code or not r.get("name"): raise PreviewError("Detail master tidak cocok: "+code)
+ label=name(r.get("itemCategoryName") or r.get("itemCategory"))
+ cid=r.get("itemCategoryId") or obj(r.get("itemCategory")).get("id")
+ if not label and cid is not None:
+  label=name(get("item-category/detail.do",{"id":cid})["d"])
+ unit=name(r.get("unit1Name") or r.get("unit1"))
+ if not unit: raise PreviewError("Satuan master kosong: "+code)
+ return dict(code=code,name=r["name"],unit=unit,category=category_code(label),label=label)
+
 def master_rows(get):
  categories={str(x['id']):name(x) for x in pages(get,'item-category/list.do')}
  for entry in pages(get,'item/list.do',{'fields':'id,no,name'}):

@@ -466,19 +466,32 @@ def sync_transactions_internal(r:Request,start:date=Form(...),end:date=Form(...)
   for k in SYNC_MODULES if module=='all' else (module,):
    try:
     with engine.connect() as c: masters={x[0]:(x[1],x[2]) for x in c.execute(text('SELECT code,unit,category FROM items'))}
-    rows,issues,stats=collect(get,k,start,end,db_id,masters,unfiltered=='yes')
+    from master_sync import master_detail
+    original=masters.copy(); recovered={}; failed_codes=set()
+    def recover(code):
+     if code in failed_codes: raise ValueError('Master belum tersedia')
+     try: x=master_detail(get,code)
+     except Exception:
+      failed_codes.add(code); raise
+     recovered[code]=x
+     return x['unit'],x['category']
+    rows,issues,stats=collect(get,k,start,end,db_id,masters,unfiltered=='yes',recover=recover)
     summary=f"Mode: {stats['mode']}; API: {stats['listed']} transaksi, {stats['details']} detail, {stats['outside']} di luar periode"
+    summary+=f'; Master otomatis: {len(recovered)}; gagal: {len(failed_codes)}'
     if issues and not rows: results.append((MODULES[k],0,summary+'; Tidak disimpan: '+ '; '.join(issues[:30]))); continue
     with engine.begin() as c:
      if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings, items, movements, bc IN SHARE ROW EXCLUSIVE MODE'))
      if c.execute(text("SELECT v FROM settings WHERE k='db_id'")).scalar()!=db_id: raise ValueError('Database berubah')
      current={x[0]:(x[1],x[2]) for x in c.execute(text('SELECT code,unit,category FROM items'))}
-     if current!=masters: raise ValueError('Master berubah')
+     if current!=original: raise ValueError('Master berubah')
+     for x in recovered.values():
+      c.execute(text('INSERT INTO items(code,name,category,unit) VALUES (:code,:name,:category,:unit)'),x)
+      c.execute(text('INSERT INTO accurate_categories(code,label) VALUES (:code,:label) ON CONFLICT(code) DO UPDATE SET label=:label'),x)
      prefix=f'AOL:{db_id}:{k}:'
      existing=c.execute(text('SELECT ref FROM movements WHERE day BETWEEN :a AND :b'),{'a':start.isoformat(),'b':end.isoformat()}).scalars().all()
      if any(not x.startswith(f'AOL:{db_id}:') for x in existing): raise ValueError('Ada mutasi manual pada periode; rekonsiliasi dahulu')
      newrefs={x['ref'] for x in rows}
-     if any(x.startswith(prefix) and x not in newrefs for x in existing): raise ValueError('Transaksi lama hilang/berubah tanggal; rekonsiliasi manual diperlukan')
+     if any(x.startswith(prefix) and x not in newrefs for x in existing): issues.append('Transaksi lama tidak ditemukan; data lama dipertahankan, rekonsiliasi manual diperlukan')
      bc_counts={}
      for row in rows:
       if engine.dialect.name=='postgresql': row['qty']=Decimal(row['qty'])
@@ -490,7 +503,7 @@ def sync_transactions_internal(r:Request,start:date=Form(...),end:date=Form(...)
        c.execute(text('INSERT INTO movement_cost(ref,value) VALUES (:ref,:value) ON CONFLICT(ref) DO UPDATE SET value=:value'),{'ref':row['ref'],'value':Decimal(row['value']) if row.get('value') is not None and engine.dialect.name=='postgresql' else row.get('value')})
      summary+='; BC: '+', '.join(f'{label}={bc_counts.get(key,0)}' for key,label in [('accurate','Keterangan Accurate'),('accurate_detail','Catatan barang Accurate'),('manual','Manual'),('empty','Belum lengkap'),('invalid','Format salah')])
      audit(c,'sync '+k+' '+str(len(rows)))
-    results.append((MODULES[k],len(rows),'Disimpan/diperbarui; '+summary+('; KENDALA: '+'; '.join(issues[:30]) if issues else '') if rows else 'Tidak ada mutasi; '+summary))
+    results.append((MODULES[k],len(rows),'Disimpan/diperbarui; '+summary+('; KENDALA: '+'; '.join(issues[:30]) if issues else '') if rows else 'Tidak ada mutasi; '+summary+('; KENDALA: '+'; '.join(issues[:30]) if issues else '')))
    except Exception as e: results.append((MODULES[k],0,'Gagal: '+(str(e) if isinstance(e,ValueError) else type(e).__name__)))
  except Exception as e: results.append(('Koneksi',0,type(e).__name__))
  return HTMLResponse(page('Hasil sinkronisasi','<section><p class="notice">Draft. Periksa semua kendala sebelum menggunakan laporan.</p><table><tr><th>Modul</th><th>Baris</th><th>Status</th></tr>'+''.join('<tr>'+''.join('<td>'+esc(v)+'</td>' for v in x)+'</tr>' for x in results)+'</table><a class="btn" href="/#laporan">Buka laporan</a></section>'),headers={'Cache-Control':'no-store'})
@@ -689,6 +702,7 @@ def run_job(job,db,kind,args,lock):
  ctx=active_job.set(job)
  try:
   with engine.connect() as c: done=c.execute(text('SELECT done FROM sync_jobs WHERE id=:j'),{'j':job}).scalar()
+  warnings=0
   for i,(label,fn,kw) in enumerate(steps(kind,args)):
    if i<done: continue
    if selected_db()!=db: raise ValueError('Database berubah; sinkronisasi dihentikan')
@@ -696,12 +710,17 @@ def run_job(job,db,kind,args,lock):
    response=fn(None,**kw)
    raw=response.body.decode(); main=raw.split('<main>',1)[-1].split('<footer>',1)[0]
    msg=unescape(re.sub('<[^>]+>',' ',main)); msg=' '.join(msg.split())[:12000]
-   if response.status_code>=400 or (kind=='transactions' and ('Gagal:' in msg or 'KENDALA:' in msg or 'Tidak disimpan:' in msg or 'Koneksi 0' in msg)):
-    raise ValueError(msg)
+   problem=response.status_code>=400 or (kind=='transactions' and ('Gagal:' in msg or 'KENDALA:' in msg or 'Tidak disimpan:' in msg or 'Koneksi 0' in msg))
+   if problem:
+    if kind!='transactions': raise ValueError(msg)
+    warnings+=1
+    msg='KENDALA: '+msg
    with engine.begin() as c:
     c.execute(text('INSERT INTO sync_job_steps VALUES (:j,:i,:m) ON CONFLICT(job,step) DO UPDATE SET message=:m'),{'j':job,'i':i,'m':msg})
     c.execute(text('UPDATE sync_jobs SET done=:n WHERE id=:j'),{'j':job,'n':i+1})
-  job_update(job,'completed','Sinkronisasi selesai. Periksa hasil dan validasi laporan.')
+  with engine.connect() as c: prior=c.execute(text('SELECT message FROM sync_job_steps WHERE job=:j'),{'j':job}).scalars().all()
+  warnings=max(warnings,sum(any(t in m for t in ('Gagal:','KENDALA:','Tidak disimpan:','Koneksi 0')) for m in prior))
+  job_update(job,'warning' if warnings else 'completed',f'Selesai dengan {warnings} batch bermasalah. Periksa hasil; coba ulang untuk rekonsiliasi.' if warnings else 'Sinkronisasi selesai. Periksa hasil dan validasi laporan.')
  except Exception as e:
   job_update(job,'failed',str(e)[:12000] if isinstance(e,ValueError) else type(e).__name__+' — periksa koneksi, izin API dan log Railway.')
  finally:
@@ -717,8 +736,10 @@ def launch(kind,args,resume=None):
    c.execute(text("UPDATE sync_jobs SET status='interrupted',message='Proses terputus; dapat dilanjutkan.' WHERE status='running'"))
    if resume:
     row=c.execute(text('SELECT db,kind,args,status FROM sync_jobs WHERE id=:j'),{'j':job}).fetchone()
-    if not row or row[0]!=db or row[3] not in ('failed','interrupted'): raise HTTPException(409,'Pekerjaan tidak dapat dilanjutkan')
-    kind,args=row[1],json.loads(row[2]); c.execute(text("UPDATE sync_jobs SET status='running' WHERE id=:j"),{'j':job})
+    if not row or row[0]!=db or row[3] not in ('failed','interrupted','warning'): raise HTTPException(409,'Pekerjaan tidak dapat dilanjutkan')
+    kind,args=row[1],json.loads(row[2]);
+    if row[3]=='warning': c.execute(text('UPDATE sync_jobs SET done=0 WHERE id=:j'),{'j':job})
+    c.execute(text("UPDATE sync_jobs SET status='running' WHERE id=:j"),{'j':job})
    else:
     total=1 if kind!='transactions' else (1 if args.get('unfiltered')=='yes' else ((date.fromisoformat(args['end'])-date.fromisoformat(args['start'])).days//7+1))*(len(SYNC_MODULES) if args['module']=='all' else 1)
     c.execute(text('INSERT INTO sync_jobs VALUES (:j,:d,:k,:a,:s,0,:t,0,:m,:c)'),dict(j=job,d=db,k=kind,a=json.dumps(args),s='running',t=total,m='Menyiapkan sinkronisasi',c=int(time.time())))
@@ -763,7 +784,7 @@ def job_page(job:str):
    finally: release_job_lock(lock)
  body=f'<section><h2>{html.escape(kind)} — {html.escape(status)}</h2><progress value="{done}" max="{max(total,1)}" style="width:100%;height:24px"></progress><p>{done}/{total} batch selesai · {calls} respons API berhasil</p><p>{html.escape(message)}</p>'
  if status=='running': body+='<p>Halaman boleh ditutup. Status diperbarui setiap 4 detik.</p><script>setTimeout(()=>location.reload(),4000)</script>'
- if status in ('failed','interrupted'): body+=f'<form method="post" action="/sync/jobs/{job}/resume"><button>Lanjutkan / coba ulang</button></form>'
+ if status in ('failed','interrupted','warning'): body+=f'<form method="post" action="/sync/jobs/{job}/resume"><button>Lanjutkan / coba ulang</button></form>'
  body+='<a class="btn secondary" href="/sync/jobs">Riwayat</a> <a class="btn secondary" href="/">Dashboard</a></section><section><h2>Hasil batch terakhir</h2>'+''.join('<p>'+html.escape(x)+'</p>' for x in results)+'</section>'
  return HTMLResponse(page('Status sinkronisasi',body),headers={'Cache-Control':'no-store'})
 @app.get('/favicon.ico',include_in_schema=False)

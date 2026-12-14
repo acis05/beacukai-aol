@@ -4,6 +4,7 @@ import json
 
 def parse_bc(description):
     if not isinstance(description,str) or not description.strip(): return None, 'empty'
+    if '|' not in description and not re.match(r'^BC\s*\.?\s*\d',description.strip(),re.I): return None,'empty'
     parts=[p.strip() for p in description.split('|')]
     if len(parts)!=3 or not re.fullmatch(r'BC\s*\.?\s*\d+(?:\.\d+)?',parts[0],re.I) or not parts[1] or len(parts[1])>120 or '\n' in parts[1]: return None,'invalid'
     for fmt in ('%d/%m/%Y','%d-%m-%Y','%Y-%m-%d'):
