@@ -107,7 +107,7 @@ async def auth(r:Request):
  if not role: raise HTTPException(401,'Login diperlukan')
  path=r.url.path
  if path!='/logout':
-  if role!='admin' and (path.startswith(('/users','/databases','/oauth','/disconnect')) or (role=='viewer' and path!='/' and not path.startswith('/report/'))): raise HTTPException(403,'Akses tidak diizinkan')
+  if role!='admin' and (path.startswith(('/users','/databases','/oauth','/disconnect','/sync/settings')) or (role=='viewer' and path!='/' and not path.startswith('/report/'))): raise HTTPException(403,'Akses tidak diizinkan')
   if path.startswith('/customs') and role not in ('admin','exim'): raise HTTPException(403,'Akses dokumen BC tidak diizinkan')
   if role=='exim' and path!='/' and not path.startswith(('/report/','/customs')): raise HTTPException(403,'Akses tidak diizinkan')
  r.state.username=username; r.state.role=role
@@ -231,7 +231,7 @@ def sync_internal(r:Request):
    new_count+=int(existing is None)
    old=existing[0] if existing else None
    if old and x['unit'] and old.casefold()!=x['unit'].casefold() and c.execute(text('SELECT COUNT(*) FROM movements WHERE code=:code'),x).scalar(): raise HTTPException(409,'Satuan berubah untuk '+x['code']+'; rekonsiliasi dahulu')
-   c.execute(text('INSERT INTO items(code,name,category,unit) VALUES (:code,:name,:category,:unit) ON CONFLICT(code) DO UPDATE SET name=:name,category=COALESCE(:category,items.category),unit=COALESCE(:unit,items.unit)'),x)
+   c.execute(text('INSERT INTO items(code,name,category,unit) VALUES (:code,:name,:category,:unit) ON CONFLICT(code) DO UPDATE SET name=:name,category=:category,unit=COALESCE(:unit,items.unit)'),x)
    c.execute(text('INSERT INTO accurate_categories(code,label) VALUES (:code,:label) ON CONFLICT(code) DO UPDATE SET label=:label'),x)
   audit(c,'sync items '+str(len(rows)))
  return HTMLResponse(page('Hasil sinkron master','<section><p>Master tersimpan/diperbarui: '+str(len(rows))+'; ID duplikat dilewati: '+str(sum(stats.values()))+'; baru: '+str(new_count)+'; diperbarui: '+str(len(rows)-new_count)+'; satuan belum terbaca: '+str(sum(not x['unit'] for x in rows))+'; kategori BC belum dikenali otomatis: '+str(sum(not x['category'] for x in rows))+'</p></section>'))
@@ -339,6 +339,7 @@ def home(r:Request):
  if r.state.role in ('admin','operator'):
   body+='<section id="integrasi"><h2>Integrasi Accurate Online</h2><p>Status OAuth: '+('Token tersimpan' if connected else 'Belum terhubung')+' · Database: '+esc(db or 'Belum dipilih')+'</p><div class="actions">'
   if r.state.role=='admin':
+   body+='<a class="btn secondary" href="/sync/settings">Pengaturan Sinkronisasi</a> '
    body+='<a class="btn" href="/oauth/start">Hubungkan Accurate</a>'
    if connected: body+='<a class="btn secondary" href="/databases">Pilih database</a><a class="btn secondary" href="/disconnect">Putuskan Data Accurate</a>'
    elif any(counts): body+='<a class="btn secondary" href="/disconnect">Reset data lokal Accurate</a>'
@@ -493,7 +494,16 @@ def sync_transactions_internal(r:Request,start:date=Form(...),end:date=Form(...)
      existing=c.execute(text('SELECT ref FROM movements WHERE day BETWEEN :a AND :b'),{'a':start.isoformat(),'b':end.isoformat()}).scalars().all()
      if any(not x.startswith(f'AOL:{db_id}:') for x in existing): raise ValueError('Ada mutasi manual pada periode; rekonsiliasi dahulu')
      newrefs={x['ref'] for x in rows}
-     if any(x.startswith(prefix) and x not in newrefs for x in existing): issues.append('Transaksi lama tidak ditemukan; data lama dipertahankan, rekonsiliasi manual diperlukan')
+     if any(x.startswith(prefix) and x not in newrefs and x.rsplit(':',1)[0] not in {r.rsplit(':',1)[0] for r in newrefs} for x in existing): issues.append('Transaksi lama tidak ditemukan; data lama dipertahankan, rekonsiliasi manual diperlukan')
+     # A fully normalized transaction is authoritative for its detail IDs.
+     from reconciliation import stale_details
+     allrefs=c.execute(text('SELECT ref FROM movements WHERE ref LIKE :p'),{'p':prefix+'%'}).scalars().all()
+     stale=stale_details(allrefs,newrefs)
+     for ref in stale:
+      for table in ('movement_cost','movement_meta','movements'):
+       c.execute(text('DELETE FROM '+table+' WHERE ref=:r'),{'r':ref})
+      audit(c,'detail removed from report '+ref)
+     summary+='; detail lama dikeluarkan: '+str(len(stale))
      bc_counts={}
      for row in rows:
       if engine.dialect.name=='postgresql': row['qty']=Decimal(row['qty'])
@@ -580,7 +590,7 @@ def disconnect(r:Request,mode:str=Form('keep'),confirm:str=Form('')):
   if mode=='reset':
    for table in RESET_TABLES: c.execute(text('DELETE FROM '+table))
    c.execute(text("DELETE FROM settings WHERE k='bound_db_id'"))
-  c.execute(text("DELETE FROM settings WHERE k IN ('token','db_id')")); audit(c,'disconnect Accurate '+mode+' by '+r.state.username)
+  c.execute(text("DELETE FROM settings WHERE k IN ('token','db_id','auto_sync','auto_nightly')")); audit(c,'disconnect Accurate '+mode+' by '+r.state.username)
  r.session.pop('state',None)
  return RedirectResponse('/',303)
 @app.get('/users',dependencies=[Depends(auth)])
@@ -727,12 +737,13 @@ def run_job(job,db,kind,args,lock):
   job_update(job,'failed',str(e)[:12000] if isinstance(e,ValueError) else type(e).__name__+' — periksa koneksi, izin API dan log Railway.')
  finally:
   active_job.reset(ctx); release_job_lock(lock)
-def launch(kind,args,resume=None):
+def launch(kind,args,resume=None,automatic=False):
  lock=acquire_job_lock()
  if lock is None: raise HTTPException(409,'Sinkronisasi lain sedang berjalan. Buka riwayat sinkronisasi.')
  try:
   db=selected_db()
   if not db: raise HTTPException(409,'Pilih database Accurate dahulu')
+  if automatic and not auto_config()['enabled']: raise HTTPException(409,'Auto sync nonaktif')
   job=resume or secrets.token_hex(16)
   with engine.begin() as c:
    c.execute(text("UPDATE sync_jobs SET status='interrupted',message='Proses terputus; dapat dilanjutkan.' WHERE status='running'"))
@@ -793,3 +804,61 @@ def job_page(job:str):
 def favicon():
  from fastapi.responses import FileResponse
  return FileResponse(os.path.join(os.path.dirname(__file__),'favicon.png'),media_type='image/png')
+
+# Persistent schedule, using the same exclusive job lock as manual sync.
+from zoneinfo import ZoneInfo
+import logging
+AUTO_DEFAULT={'enabled':False,'interval':15,'days':7}
+def auto_config():
+ with engine.connect() as c:
+  raw=c.execute(text("SELECT v FROM settings WHERE k='auto_sync'")).scalar()
+ return dict(AUTO_DEFAULT,**json.loads(raw)) if raw else AUTO_DEFAULT.copy()
+
+@app.get('/sync/settings',dependencies=[Depends(auth)])
+def auto_settings(r:Request):
+ cfg=auto_config()
+ def opts(values,key):
+  return ''.join(f'<option value="{v}"'+(' selected' if cfg[key]==v else '')+f'>{v}</option>' for v in values)
+ return HTMLResponse(page('Pengaturan Sinkronisasi','<section><form method="post"><label><input type="checkbox" name="enabled" value="yes" '+('checked' if cfg['enabled'] else '')+'>Aktifkan sinkronisasi otomatis</label><label>Interval transaksi (menit)<select name="interval">'+opts((5,15,30,60),'interval')+'</select></label><label>Periksa ulang (hari)<select name="days">'+opts((7,30,90),'days')+'</select></label><p>Master setiap 60 menit, opname setiap 30 menit. Pemeriksaan malam mencakup minimal 7 hari. Jadwal mengikuti WIB dan menunggu pekerjaan aktif selesai. Perubahan di luar periode perlu sinkron manual.</p><button>Simpan</button></form><a href="/sync/jobs">Riwayat sinkronisasi</a></section>'))
+
+@app.post('/sync/settings',dependencies=[Depends(auth)])
+def save_auto_settings(r:Request,enabled:str=Form(''),interval:int=Form(15),days:int=Form(7)):
+ guard(r)
+ if interval not in (5,15,30,60) or days not in (7,30,90): raise HTTPException(400,'Pengaturan tidak valid')
+ with engine.begin() as c:
+  c.execute(text("INSERT INTO settings VALUES ('auto_sync',:v) ON CONFLICT(k) DO UPDATE SET v=:v"),{'v':json.dumps(dict(enabled=enabled=='yes',interval=interval,days=days))})
+  audit(c,'auto sync settings '+r.state.username)
+ return RedirectResponse('/sync/settings',303)
+
+def auto_tick():
+ cfg=auto_config(); db=selected_db()
+ if not cfg['enabled'] or not db: return
+ now=datetime.now(ZoneInfo('Asia/Jakarta')); today=now.date(); stamp=int(time.time())
+ with engine.connect() as c:
+  last={k:c.execute(text('SELECT MAX(created) FROM sync_jobs WHERE db=:d AND kind=:k'),{'d':db,'k':k}).scalar() or 0 for k in ('items','transactions','opname')}
+  nightly=c.execute(text("SELECT v FROM settings WHERE k='auto_nightly'")).scalar()
+ # Most overdue job first, so a slow module cannot starve the others.
+ due=[((stamp-last[k])/seconds,k) for k,seconds in [('items',3600),('opname',1800),('transactions',cfg['interval']*60)] if stamp-last[k]>=seconds]
+ night=now.hour>=1 and nightly!=db+':'+str(today) and stamp-last['transactions']>=cfg['interval']*60
+ if night: due.append(((stamp-last['transactions'])/(cfg['interval']*60)+0.01,'night'))
+ if not due: return
+ _,kind=max(due); days=cfg['days']; args={}
+ if kind!='items': args=dict(start=str(today-timedelta(days=days-1)),end=str(today))
+ if kind in ('transactions','night'): args.update(module='all',unfiltered='')
+ try: response=launch('transactions' if kind=='night' else kind,args,automatic=True)
+ except HTTPException as e:
+  if e.status_code==409: return
+  raise
+ if kind=='night':
+  with engine.begin() as c: c.execute(text("INSERT INTO settings VALUES ('auto_nightly',:v) ON CONFLICT(k) DO UPDATE SET v=:v"),{'v':db+':'+str(today)})
+
+_auto_stop=threading.Event()
+def auto_loop():
+ while not _auto_stop.wait(30):
+  try: auto_tick()
+  except Exception: logging.getLogger('beabridge').exception('Auto sync scheduler error')
+@app.on_event('startup')
+def start_auto_scheduler():
+ _auto_stop.clear(); threading.Thread(target=auto_loop,daemon=True).start()
+@app.on_event('shutdown')
+def stop_auto_scheduler(): _auto_stop.set()
