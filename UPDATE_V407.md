@@ -1,0 +1,2 @@
+# v4.0.7 Stable Sync Engine
+Shared pagination for master, categories, transaction modules and opname. Stable id ascending sort, deduplication by string ID, three attempts for fully repeated pages, endpoint/page/ID diagnostics. Partial overlaps are counted; they do not establish completeness. Existing master atomic write and job-level checkpoints retained; no page-level persistence or schema changes. Test with live Accurate before relying on reports. Back up PostgreSQL and deploy all files, including pagination.py.

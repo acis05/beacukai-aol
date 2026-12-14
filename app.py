@@ -219,7 +219,8 @@ def sync_internal(r:Request):
  h['X-Session-ID']=d['session']
  from master_sync import master_rows
  def get(path,params): return api(host.rstrip('/')+'/accurate/api/'+path,h,params)
- try: rows=list(master_rows(get))
+ stats={}
+ try: rows=list(master_rows(get,stats))
  except Exception as e: return HTMLResponse(page('Sinkron master gagal','<section><p class="notice">'+html.escape(str(e) if isinstance(e,ValueError) else type(e).__name__)+'</p><p>Periksa scope item_view dan item_category_view serta response detail.</p><a href="/">Kembali</a></section>'),status_code=502)
  with engine.begin() as c:
   if engine.dialect.name=='postgresql': c.execute(text('LOCK TABLE settings, items, movements IN SHARE ROW EXCLUSIVE MODE'))
@@ -233,7 +234,7 @@ def sync_internal(r:Request):
    c.execute(text('INSERT INTO items(code,name,category,unit) VALUES (:code,:name,:category,:unit) ON CONFLICT(code) DO UPDATE SET name=:name,category=COALESCE(:category,items.category),unit=COALESCE(:unit,items.unit)'),x)
    c.execute(text('INSERT INTO accurate_categories(code,label) VALUES (:code,:label) ON CONFLICT(code) DO UPDATE SET label=:label'),x)
   audit(c,'sync items '+str(len(rows)))
- return HTMLResponse(page('Hasil sinkron master','<section><p>Master tersimpan/diperbarui: '+str(len(rows))+'; baru: '+str(new_count)+'; diperbarui: '+str(len(rows)-new_count)+'; satuan belum terbaca: '+str(sum(not x['unit'] for x in rows))+'; kategori BC belum dikenali otomatis: '+str(sum(not x['category'] for x in rows))+'</p></section>'))
+ return HTMLResponse(page('Hasil sinkron master','<section><p>Master tersimpan/diperbarui: '+str(len(rows))+'; ID duplikat dilewati: '+str(sum(stats.values()))+'; baru: '+str(new_count)+'; diperbarui: '+str(len(rows)-new_count)+'; satuan belum terbaca: '+str(sum(not x['unit'] for x in rows))+'; kategori BC belum dikenali otomatis: '+str(sum(not x['category'] for x in rows))+'</p></section>'))
 
 CATS=['BB','BP','FG','WIP','ASET','SCRAP']; KINDS=['IN','OUT','PROD','TRANSFER','ADJ','OPEN']
 HEADERS={'items':['code','name','category','unit'],'movements':['ref','day','code','qty','kind'],'bc':['ref','doc_type','doc_no','doc_date']}
@@ -477,6 +478,7 @@ def sync_transactions_internal(r:Request,start:date=Form(...),end:date=Form(...)
      return x['unit'],x['category']
     rows,issues,stats=collect(get,k,start,end,db_id,masters,unfiltered=='yes',recover=recover)
     summary=f"Mode: {stats['mode']}; API: {stats['listed']} transaksi, {stats['details']} detail, {stats['outside']} di luar periode"
+    summary+=f'; ID duplikat dilewati: {stats.get("duplicates",0)}'
     summary+=f'; Master otomatis: {len(recovered)}; gagal: {len(failed_codes)}'
     if issues and not rows: results.append((MODULES[k],0,summary+'; Tidak disimpan: '+ '; '.join(issues[:30]))); continue
     with engine.begin() as c:

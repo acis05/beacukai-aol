@@ -1,5 +1,6 @@
 from datetime import date, datetime
 from decimal import Decimal
+from pagination import Pagination
 from accurate_read import normalize, PreviewError, obj, name
 def normalize_base_unit(line):
  return name(obj(line.get("item")).get("unit1"))
@@ -9,22 +10,19 @@ def day_of(v):
  except ValueError: return datetime.strptime(str(v),'%d/%m/%Y').date()
 def collect(get,module,start,end,db_id,masters,unfiltered=False,recover=None):
  rows=[]; issues=[]; seen=set(); stats={"listed":0,"outside":0,"details":0,"mode":"tanpa filter API" if unfiltered else "filter API"}
- p=1
+ pager=Pagination(get,module+'/list.do'); p=1
  while True:
   params={'sp.page':p,'sp.pageSize':20}
   if not unfiltered:
    if start==end: params.update({'filter.transDate.op':'EQUAL','filter.transDate.val':start.strftime('%d/%m/%Y')})
    else: params.update({'filter.transDate.op':'BETWEEN','filter.transDate.val[0]':start.strftime('%d/%m/%Y'),'filter.transDate.val[1]':end.strftime('%d/%m/%Y')})
-  data=get(module+'/list.do',params)
-  if p==1 and not unfiltered and data.get('d')==[]:
+  entries,count=pager.read(p,params)
+  if p==1 and not unfiltered and not entries:
    unfiltered=True; stats['mode']='fallback tanpa filter API'; continue
-  entries=data['d']; count=int(data['sp']['pageCount'])
-  if not isinstance(entries,list) or (not entries and p<count): raise PreviewError('Pagination tidak valid')
+  stats['duplicates']=pager.duplicates
   for e in entries:
    stats['listed']+=1
-   rid=e['id'];
-   if rid in seen: raise PreviewError('ID berulang pada pagination')
-   seen.add(rid)
+   rid=e['id']
    try:
     if e.get('transDate') and not start<=day_of(e['transDate'])<=end:
      stats['outside']+=1; continue
