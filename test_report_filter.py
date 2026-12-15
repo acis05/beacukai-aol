@@ -23,5 +23,5 @@ class ReportFilter(unittest.TestCase):
    for n in (1,2):
     _,rows=app.report(n,a,b); self.assertEqual(len(rows),5); self.assertTrue(all(r[2].endswith('yes') for r in rows))
    for n in range(3,8):
-    _,rows=app.report(n,a,b); self.assertEqual(len(rows),1); self.assertEqual(tuple(rows[0][3:8]),(10,20,3,0,27))
+    _,rows=app.report(n,a,b); self.assertEqual(len(rows),2); self.assertTrue(all(tuple(r[3:8])==(10,169,3,0,176) for r in rows))
   e.dispose()

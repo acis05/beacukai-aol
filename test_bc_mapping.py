@@ -10,6 +10,9 @@ class TestBC(unittest.TestCase):
   self.assertEqual(parse_bc('BC.21 | 12345 | 17/11/2026'),(('BC.21','12345','2026-11-17'),'accurate'))
   self.assertEqual(resolve_bc({'description':'BC.21 | 12345 | 17/11/2026','detailNotes':'BC.23 | 0007 | 18-11-2026'}),(('BC.23','0007','2026-11-18'),'accurate_detail'))
   self.assertEqual(resolve_bc({'description':'BC.21 | 12345 | 17/11/2026','detailNotes':'Catatan biasa'})[1],'accurate')
+ def test_partial_and_fallback(self):
+  self.assertEqual(parse_bc(" | 000123 | "),((None,"000123",None),"accurate"))
+  self.assertEqual(resolve_bc({"description":"BC 2.3 | 0001 | 01/12/2026","detailNotes":"catatan | lain"})[1],"accurate")
  def test_sync(self):
   with create_engine('sqlite://').begin() as c:
    for sql in ['CREATE TABLE bc(ref TEXT PRIMARY KEY,doc_type TEXT,doc_no TEXT,doc_date TEXT)','CREATE TABLE bc_source(ref TEXT PRIMARY KEY,source TEXT)','CREATE TABLE customs_audit(stamp TEXT,username TEXT,ref TEXT,old_data TEXT,new_data TEXT)']: c.execute(text(sql))

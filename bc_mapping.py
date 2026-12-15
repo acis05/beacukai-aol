@@ -6,19 +6,24 @@ def parse_bc(description):
     if not isinstance(description,str) or not description.strip(): return None, 'empty'
     if '|' not in description and not re.match(r'^BC\s*\.?\s*\d',description.strip(),re.I): return None,'empty'
     parts=[p.strip() for p in description.split('|')]
-    if len(parts)!=3 or not re.fullmatch(r'BC\s*\.?\s*\d+(?:\.\d+)?',parts[0],re.I) or not parts[1] or len(parts[1])>120 or '\n' in parts[1]: return None,'invalid'
-    for fmt in ('%d/%m/%Y','%d-%m-%Y','%Y-%m-%d'):
-        try: day=datetime.strptime(parts[2],fmt).date().isoformat(); break
-        except ValueError: continue
-    else: return None,'invalid'
-    return (parts[0],parts[1],day),'accurate'
+    if len(parts)!=3 or not any(parts): return None,'invalid'
+    kind,number,raw_date=parts
+    if kind and not re.fullmatch(r'BC\s*\.?\s*\d+(?:\.\d+)?',kind,re.I): return None,'invalid'
+    if len(number)>120 or '\n' in number: return None,'invalid'
+    day=None
+    if raw_date:
+        for fmt in ('%d/%m/%Y','%d-%m-%Y','%Y-%m-%d'):
+            try: day=datetime.strptime(raw_date,fmt).date().isoformat(); break
+            except ValueError: continue
+        else: return None,'invalid'
+    return (kind or None,number or None,day),'accurate'
 
 def resolve_bc(row):
     detail, ds = parse_bc(row.get('detailNotes'))
     header, hs = parse_bc(row.get('description'))
     if detail: return detail, 'accurate_detail'
-    if ds == 'invalid' and '|' in str(row.get('detailNotes')): return None, 'invalid'
     if header: return header, 'accurate'
+    if ds == 'invalid': return None, 'invalid'
     return None, hs
 
 def apply_bc(c,row,text):

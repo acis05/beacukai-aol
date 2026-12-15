@@ -293,15 +293,11 @@ def report(n,start,end):
    p['kind']='IN' if n==1 else 'OUT'; sql='SELECT m.day,COALESCE(mm.number,m.ref),m.code,i.name,i.unit,m.qty,b.doc_type,b.doc_no,b.doc_date,mc.value FROM movements m JOIN items i ON i.code=m.code LEFT JOIN bc b ON b.ref=m.ref LEFT JOIN movement_meta mm ON mm.ref=m.ref LEFT JOIN movement_cost mc ON mc.ref=m.ref WHERE m.day BETWEEN :a AND :b AND m.kind=:kind ORDER BY m.day,m.ref'; headers=['Tanggal','Referensi','Kode','Barang','Satuan','Qty bertanda','Jenis BC','Nomor BC','Tanggal BC','Nilai Barang']
   else:
    p['cat']={3:'BB',4:'FG',5:'WIP',6:'ASET',7:'SCRAP'}[n]; sql="SELECT i.code,i.name,i.unit,COALESCE(SUM(CASE WHEN m.day<:a THEN m.qty ELSE 0 END),0),COALESCE(SUM(CASE WHEN m.day BETWEEN :a AND :b AND m.qty>0 AND m.kind<>'ADJ' THEN m.qty ELSE 0 END),0),COALESCE(SUM(CASE WHEN m.day BETWEEN :a AND :b AND m.qty<0 AND m.kind<>'ADJ' THEN -m.qty ELSE 0 END),0),COALESCE(SUM(CASE WHEN m.day BETWEEN :a AND :b AND m.kind='ADJ' THEN m.qty ELSE 0 END),0),COALESCE(SUM(CASE WHEN m.day<=:b THEN m.qty ELSE 0 END),0) FROM items i LEFT JOIN movements m ON m.code=i.code WHERE (i.category=:cat OR (:cat='BB' AND i.category='BP')) GROUP BY i.code,i.name,i.unit ORDER BY i.code"; headers=['Kode','Barang','Satuan','Awal','Masuk','Keluar','Penyesuaian','Akhir']
-  if n in (3,4):
-   p['label']='bahan baku' if n==3 else 'barang jadi'
-   sql=sql.replace("WHERE (i.category=:cat OR (:cat='BB' AND i.category='BP'))", "JOIN accurate_categories ac ON ac.code=i.code WHERE LOWER(TRIM(ac.label))=:label")
   if n<=2:
    sql=sql.replace(' ORDER BY m.day,m.ref', ' AND '+BC_PRESENT+' ORDER BY m.day,m.ref')
   else:
-   # Filter individual movements before aggregation, including opening balance.
-   sql=sql.replace('LEFT JOIN movements m ON m.code=i.code', 'JOIN movements m ON m.code=i.code JOIN bc b ON b.ref=m.ref')
-   sql=sql.replace(' GROUP BY i.code,i.name,i.unit', ' AND m.day<=:b AND '+BC_PRESENT+' GROUP BY i.code,i.name,i.unit')
+   # Include all classified items, even without BC or movement in the period.
+   sql=sql.replace('LEFT JOIN movements m ON m.code=i.code', 'LEFT JOIN movements m ON m.code=i.code AND m.day<=:b')
   rows=c.execute(text(sql),p).fetchall()
   if n>=3:
    headers+=['Hasil Opname','Selisih']
@@ -325,7 +321,7 @@ def view(n:int,start:date,end:date,download:bool=False):
  dates=date_columns(h)
  rows=[tuple(report_date(v,display=True) if i in dates else v for i,v in enumerate(row)) for row in rows]
  esc=lambda x:html.escape(format(x,',.2f').rstrip('0').rstrip('.').translate(str.maketrans(',.','.,')) if isinstance(x,(Decimal,float)) else str(x if x is not None else ''))
- return HTMLResponse(page(NAMES[n-1],'<section><p>Draft — hanya mutasi dengan minimal satu isian Jenis BC, Nomor BC atau Tanggal BC. Saldo laporan 3–7 dihitung dari mutasi ber-BC saja; bukan saldo stok keseluruhan. Nilai barang: cost transaksi jika tersedia. Opname: hasil terakhir dalam periode; kosong jika tidak tersedia atau beberapa dokumen pada tanggal terakhir.</p><p>'+esc(diagnostic)+'</p>'+('<p class="notice">Kategori Accurate: '+('Bahan Baku' if n==3 else 'Barang Jadi')+'. Sumber: histori transaksi lokal hasil sinkronisasi Accurate; saldo awal belum tervalidasi. <a href="/stock-history">Preview histori API 7 hari</a>.</p>' if n in (3,4) else '')+'<a class="btn secondary" href="/#sinkron">Sinkronisasi transaksi</a> '+('<p class="notice">Tidak ada mutasi ber-BC sesuai periode/kategori. Periksa dokumen kepabeanan dan hasil sinkronisasi.</p>' if not rows else '')+'<a href="?start='+str(start)+'&end='+str(end)+'&download=true">Excel</a><table border=1 cellpadding=8><tr>'+''.join('<th>'+esc(x)+'</th>' for x in h)+'</tr>'+''.join('<tr>'+''.join('<td>'+esc(x)+'</td>' for x in row)+'</tr>' for row in rows)+'</table></section>'))
+ return HTMLResponse(page(NAMES[n-1],'<section><p>Draft — laporan 1–2 memerlukan minimal satu isian BC. Laporan 3–7 mencakup seluruh mutasi lokal sesuai kategori, termasuk tanpa BC. Nilai barang: cost transaksi jika tersedia. Opname: hasil terakhir dalam periode; kosong jika tidak tersedia atau beberapa dokumen pada tanggal terakhir.</p><p>'+esc(diagnostic)+'</p>'+('<p class="notice">Kategori Accurate: '+('Bahan Baku dan Penolong (BB/BP)' if n==3 else 'Barang Jadi (FG)')+'. Sumber: histori transaksi lokal hasil sinkronisasi Accurate; saldo awal belum tervalidasi. <a href="/stock-history">Preview histori API 7 hari</a>.</p>' if n in (3,4) else '')+'<a class="btn secondary" href="/#sinkron">Sinkronisasi transaksi</a> '+('<p class="notice">Tidak ada data sesuai periode/kategori. Untuk laporan 1–2, periksa dokumen BC dan hasil sinkronisasi.</p>' if not rows else '')+'<a href="?start='+str(start)+'&end='+str(end)+'&download=true">Excel</a><table border=1 cellpadding=8><tr>'+''.join('<th>'+esc(x)+'</th>' for x in h)+'</tr>'+''.join('<tr>'+''.join('<td>'+esc(x)+'</td>' for x in row)+'</tr>' for row in rows)+'</table></section>'))
 @app.get('/',response_class=HTMLResponse,dependencies=[Depends(auth)])
 def home(r:Request):
  with engine.connect() as c:

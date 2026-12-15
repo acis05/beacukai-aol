@@ -50,7 +50,7 @@ def collect(get,module,start,end,db_id,masters,unfiltered=False,recover=None):
      if code not in masters: raise ValueError('Kode belum ada di master: '+str(code))
      master_unit, category=masters[code]
      if not master_unit: raise ValueError('Satuan master kosong: '+str(code))
-     if module=='receive-item':
+     if module in ('receive-item','delivery-order'):
       base_unit=normalize_base_unit(line)
       if base_unit and master_unit.strip().casefold()==base_unit.strip().casefold():
        q=Decimal(str(line['quantityDefault'])) if line.get('quantityDefault') is not None else q*Decimal(str(line.get('unitRatio',1)))
